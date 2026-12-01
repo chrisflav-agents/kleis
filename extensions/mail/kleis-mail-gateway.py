@@ -86,6 +86,7 @@ STAGED_FOR = 3600
 ADDRESS = re.compile(r"^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(\.[a-z0-9-]+)+$")
 MESSAGE_ID = re.compile(r"^<[^<>\s]+>$")
 FLAG = re.compile(r"^\\?[A-Za-z$][A-Za-z0-9$_-]*$")
+DIGITS = re.compile(r"^[0-9]+$")
 MEDIA_TYPE = re.compile(r"^[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*$")
 
 
@@ -384,6 +385,7 @@ def address_list(body, key):
 # losing them costs a sender one retry.
 _staged = {}
 _staged_lock = threading.Lock()
+_uploading = threading.BoundedSemaphore(4)
 
 
 def account_key(raw):
@@ -473,10 +475,20 @@ def take(key, ids):
 
 
 def restore(key, taken):
+    """Put back what a failed send took -- what still fits: files staged while it was sending
+    count first, and the limits `stage` keeps are not to be exceeded by a failure."""
     with _staged_lock:
         files = _staged.setdefault(key, {})
+        total = sum(len(f[3]) for fs in _staged.values() for f in fs.values())
+        mine = sum(len(f[3]) for f in files.values())
         for i, f in taken:
-            files[i] = f
+            if len(files) < MAX_ATTACHMENTS and mine + len(f[3]) <= MAX_STAGED \
+                    and total + len(f[3]) <= MAX_STAGED_TOTAL:
+                files[i] = f
+                mine += len(f[3])
+                total += len(f[3])
+        if not files:
+            _staged.pop(key, None)
 
 
 def drop(key, sid):
@@ -636,6 +648,13 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write("%s %s\n" % (self.command, fmt % args))
 
     def reply(self, status, payload, ctype="application/json", extra=None):
+        # A body nobody read -- a route that takes none, a refusal before the read, chunked
+        # framing this does not speak -- would be read as the next request on a connection kleis
+        # reuses. Such an answer is the connection's last.
+        if not getattr(self, "consumed", False) and (
+                self.headers.get("Transfer-Encoding")
+                or (self.headers.get("Content-Length") or "0").strip() not in ("", "0")):
+            self.close_connection = True
         data = payload if isinstance(payload, bytes) else \
             (json.dumps(payload, ensure_ascii=False, indent=1) + "\n").encode()
         self.send_response(status)
@@ -652,7 +671,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def body(self):
         n = self.headers.get("Content-Length") or "0"
-        if not n.isdigit():
+        if not DIGITS.match(n):
             self.close_connection = True
             raise Fail(400, "Content-Length is a number")
         n = int(n)
@@ -661,6 +680,7 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             raise Fail(413, "request body too large")
         raw = self.rfile.read(n) if n else b"{}"
+        self.consumed = True
         try:
             value = json.loads(raw)
         except ValueError:
@@ -674,14 +694,22 @@ class Handler(BaseHTTPRequestHandler):
         kleis keeps connections to the gateway open, and an unread body would be read as the
         next request on it."""
         n = self.headers.get("Content-Length")
-        if n is None or not n.isdigit():
+        if n is None or not DIGITS.match(n):
             self.close_connection = True
             raise Fail(411, "send the file with a Content-Length")
         n = int(n)
         if n > MAX_ATTACHMENT:
             self.close_connection = True
             raise Fail(413, f"a file is at most {MAX_ATTACHMENT >> 20} MiB")
-        data = self.rfile.read(n)
+        # At most a few uploads in memory at once: each may be 20 MiB before any limit applies.
+        if not _uploading.acquire(timeout=60):
+            self.close_connection = True
+            raise Fail(503, "too many uploads at once; try again shortly")
+        try:
+            data = self.rfile.read(n)
+        finally:
+            _uploading.release()
+        self.consumed = True
         if len(data) != n:
             self.close_connection = True
             raise Fail(400, "the file ended early")

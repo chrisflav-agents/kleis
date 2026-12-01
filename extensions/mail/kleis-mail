@@ -72,7 +72,8 @@ def call(method, path, body=None, raw=False, upload=None, timeout=120):
         sys.exit(f"kleis-mail: cannot reach {URL}: {e.reason}")
     except TimeoutError:
         # The request may still have done its work: a send that timed out may have gone.
-        sys.exit(f"kleis-mail: no answer within {timeout} s; check Sent before trying again")
+        sys.exit(f"kleis-mail: no answer within {timeout} s (if this was a send, it may have "
+                 "gone: check Sent before trying again)")
     except OSError as e:
         sys.exit(f"kleis-mail: {URL}: {e}")
 
