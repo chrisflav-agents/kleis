@@ -45,11 +45,19 @@ kind     = "header"
 name     = "X-Kleis-Mail-Account"
 template = "{{secret}}"
 
-# Every write is JSON, whatever the client calls it.
+# Every write but a staged attachment is JSON, whatever the client calls it. An attachment's
+# body is the file itself, which no fact is read from: bound to no decoder here, it is opaque as
+# long as the client sends it as application/octet-stream (which `kleis-mail` does), and a body
+# the JSON decoder were made to read would be refused as undecodable.
 [[decoder]]
 media   = ["*"]
 decoder = "json"
-match   = "POST kleis-mail /{rest*}"
+match   = "POST kleis-mail /send"
+
+[[decoder]]
+media   = ["*"]
+decoder = "json"
+match   = "POST kleis-mail /mailboxes/{rest*}"
 
 # ---------------------------------------------------------------- reading
 
@@ -90,3 +98,10 @@ emit    = ['operation("move_message")', 'mailbox($mailbox)', 'message($uid)',
 [[route]]
 match = "POST kleis-mail /send"
 emit  = ['operation("send")']
+
+# Staging a file for /send to attach. An operation of its own, not `send`: it has no recipients,
+# so a spec that bounds whom mail goes to would refuse every upload as `send`; and who receives
+# the file is decided where it is sent, by /send, which names it.
+[[route]]
+match = "POST kleis-mail /attachments"
+emit  = ['operation("attach")']
