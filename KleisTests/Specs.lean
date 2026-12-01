@@ -274,6 +274,8 @@ def specTests : IO Unit := do
     (spentOn (send "{\"to\": [\"a@example.org\"], \"text\": \"t\", \"attachments\": [\"x\"]}")) none
   checkEq "a file called JSON that is not is refused, not passed unread"
     (spentOn (stage "%PDF-1.4" "application/json")) none
+  checkEq "drops a staged file"
+    (spentOn (choose reg tok "DELETE" "kleis-mail" "/attachments/abc")) (some "mail/christian")
   checkEq "reads the calendar"
     (spentOn (choose reg tok "PROPFIND" "dav.example.org" "/")) (some "caldav/christian")
   checkEq "writes an event in its calendar"
@@ -303,6 +305,8 @@ spec clerk
   checkEq "but stages nothing without `attach`"
     (spentOn (choose clerkReg clerk "POST" "kleis-mail" "/attachments?filename=a.pdf" "%PDF"
       (some "application/octet-stream"))) none
+  checkEq "nor drops one"
+    (spentOn (choose clerkReg clerk "DELETE" "kleis-mail" "/attachments/abc")) none
 
   group "a compiled grant cannot be reached without its spec"
   let byName ← match specToken [] ["secretary/mail/christian"] with

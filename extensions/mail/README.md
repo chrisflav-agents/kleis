@@ -56,7 +56,9 @@ spec secretary
     allow send where recipient all ends_with "@example.org"
 ```
 
-`attach` lets the token stage files for the mail it sends; without it, `send` sends text only.
+`attach` lets the token stage files for the mail it sends. A token without it cannot stage
+files, so its `send` sends text -- unless it is handed the id of a file another token staged
+on the same account (see below).
 
 ## The vocabulary
 
@@ -68,7 +70,7 @@ spec secretary
 | `set_flags` | `flag` | `POST …/{uid}/flags` |
 | `move_message` | `move` | `POST …/{uid}/move` |
 | `send` | | `POST /send` |
-| `attach` | | `POST /attachments` (stage a file for `send`) |
+| `attach` | | `POST /attachments` (stage a file for `send`), `DELETE /attachments/{id}` |
 
 Fields: `recipient` (several values: every address in `to`, `cc` and `bcc`), `mailbox`,
 `move_target`.
@@ -97,7 +99,17 @@ does both:
 2. `POST /send` with `"attachments": ["<id>", …]`. Recipients are read and checked exactly as
    without attachments: a spec that bounds whom mail goes to bounds where its files go.
 
-A staged file belongs to the account that staged it (the gateway keys it by the account kleis
-attached, so another identity cannot name it), is used up by the message that sends it, and is
-dropped after an hour. Limits: 20 MiB a file, 20 files and 40 MiB staged per account at once.
-The gateway keeps staged files in memory, so restarting it drops them.
+A staged file is kept per mail account: the gateway keys it by the account kleis attached, so a
+token spending another account cannot name it, but every token spending the same account can --
+the id, 128 random bits, is the secret. kleis's policy cannot tell a `/send` that names files
+from one that does not (one request is one operation), so what `attach` bounds is who may
+*stage*; ids do appear in the audit log of the `/send` that names them. Give two specs the same
+account only if you mean them to share it.
+
+A file is used up by the message that sends it (taken under a lock, so two sends naming it do
+not both send it, and put back if SMTP fails), can be dropped with `DELETE /attachments/{id}`
+(`kleis-mail` does this when a send is refused), and expires after an hour. Limits: 20 MiB a
+file; 20 files and 40 MiB staged per account; 200 MiB across the gateway. A message names each
+file once. Types that are structure rather than a file (`message/*`, `multipart/*`) are attached
+as `application/octet-stream`. The gateway keeps staged files in memory, so restarting it drops
+them.

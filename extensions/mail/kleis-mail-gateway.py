@@ -28,6 +28,7 @@ The API, every response JSON unless it says otherwise:
     POST /mailboxes/{mailbox}/messages/{uid}/flags            {"add": [...], "remove": [...]}
     POST /mailboxes/{mailbox}/messages/{uid}/move             {"to": "Archive"}
     POST /attachments?filename=&type=   the file's bytes; stages it for /send -> {"id": ...}
+    DELETE /attachments/{id}            drops a staged file that will not be sent
     POST /send   {"to": [...], "cc": [...], "bcc": [...], "subject": "", "text": "",
                   "in_reply_to": "<id@host>", "references": ["<id@host>", ...],
                   "attachments": ["<id from /attachments>", ...]}
@@ -35,8 +36,9 @@ The API, every response JSON unless it says otherwise:
 Attachments go in two steps so that what kleis decides on stays small. /send is JSON that kleis
 reads in full -- every recipient a spec may bound -- and kleis reads a body only up to its decode
 limit, so files cannot travel in it. A file is staged first, as raw bytes no policy needs to
-read, and /send names it. A staged file belongs to the account that staged it, is used up by the
-message that sends it, and is dropped after an hour if no message does.
+read, and /send names it. A staged file is kept for the account that staged it -- any token
+spending that account can name it, so its id is the secret -- is used up by the message that
+sends it, and is dropped after an hour if no message does.
 
 Reading never marks a message seen (BODY.PEEK). A sent message is From the login, and a copy is
 appended to the mailbox flagged \\Sent, if the server has one.
@@ -77,6 +79,7 @@ TIMEOUT = 60
 # for the message that sends it. Most mail servers refuse a message much past 25 MB anyway.
 MAX_ATTACHMENT = 20 << 20
 MAX_STAGED = 40 << 20
+MAX_STAGED_TOTAL = 200 << 20
 MAX_ATTACHMENTS = 20
 STAGED_FOR = 3600
 
@@ -384,8 +387,8 @@ _staged_lock = threading.Lock()
 
 
 def account_key(raw):
-    """Whose a staged file is: the whole account kleis attached, which no other identity's
-    request carries. Hashed, so the password is not kept as a key."""
+    """Whose a staged file is: the whole account kleis attached. Hashed, so the password is not
+    kept as a key. Every token spending that account shares the pool; an id is the secret."""
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
@@ -406,13 +409,25 @@ def attachment_name(value):
     return name or "attachment"
 
 
+# What a compressed file is, from the encoding `mimetypes` reports beside the type (.tar.gz is
+# an application/x-tar that is gzip-encoded, and it is the gzip that is attached).
+ENCODED = {"gzip": "application/gzip", "bzip2": "application/x-bzip2", "xz": "application/x-xz",
+           "compress": "application/x-compress", "br": "application/x-brotli"}
+
+
 def media_type(value, filename):
     if value:
         value = value.strip().lower()
         if not MEDIA_TYPE.match(value):
             raise Fail(400, "`type` is a media type such as application/pdf")
-        return value
-    return mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    else:
+        guessed, encoding = mimetypes.guess_type(filename)
+        value = ENCODED.get(encoding, "application/octet-stream") if encoding else guessed
+    # A part of these types is structure, not a file: base64 is not allowed in one (RFC 2046),
+    # and a multipart has no boundary here. Attached as the bytes they are.
+    if not value or value.startswith(("multipart/", "message/")):
+        return "application/octet-stream"
+    return value
 
 
 def stage(key, filename, ctype, data):
@@ -421,41 +436,76 @@ def stage(key, filename, ctype, data):
         _expire(now)
         files = _staged.setdefault(key, {})
         if len(files) >= MAX_ATTACHMENTS:
-            raise Fail(429, f"{MAX_ATTACHMENTS} files are already staged; send them, or wait "
-                            "an hour for them to expire")
+            raise Fail(429, f"{MAX_ATTACHMENTS} files are already staged; send or delete them, "
+                            "or wait an hour for them to expire")
         if sum(len(f[3]) for f in files.values()) + len(data) > MAX_STAGED:
             raise Fail(413, f"staging this would hold more than {MAX_STAGED >> 20} MiB for "
-                            "this account; send what is staged first")
+                            "this account; send or delete what is staged first")
+        if sum(len(f[3]) for fs in _staged.values() for f in fs.values()) + len(data) \
+                > MAX_STAGED_TOTAL:
+            raise Fail(503, "the gateway is holding as much as it will; try again later")
         sid = secrets.token_urlsafe(16)
         files[sid] = (now + STAGED_FOR, filename, ctype, data)
     return {"id": sid, "filename": filename, "content_type": ctype, "size": len(data),
             "expires_in": STAGED_FOR}
 
 
-def staged(key, ids):
-    """The staged files `ids` name, in that order. Left staged until the message is sent, so a
-    send that fails can be tried again."""
+def take(key, ids):
+    """Take the staged files `ids` name, in that order, out of staging. Taken, not read: two
+    sends naming one file cannot both send it. A send that fails puts them back (`restore`)."""
     if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
         raise Fail(400, "`attachments` is an array of ids from POST /attachments")
     if len(ids) > MAX_ATTACHMENTS:
         raise Fail(400, f"a message has at most {MAX_ATTACHMENTS} attachments")
+    if len(set(ids)) != len(ids):
+        raise Fail(400, "`attachments` names a file twice")
     with _staged_lock:
         _expire(time.time())
         files = _staged.get(key, {})
         missing = [i for i in ids if i not in files]
         if missing:
             raise Fail(400, f"no staged attachment `{missing[0]}`: it expired, was already "
-                            "sent, or was staged with another account")
-        return [files[i][1:] for i in ids]
-
-
-def unstage(key, ids):
-    with _staged_lock:
-        files = _staged.get(key, {})
-        for i in ids:
-            files.pop(i, None)
+                            "sent or deleted, or was staged with another account")
+        taken = [(i, files.pop(i)) for i in ids]
         if not files:
             _staged.pop(key, None)
+    return taken
+
+
+def restore(key, taken):
+    with _staged_lock:
+        files = _staged.setdefault(key, {})
+        for i, f in taken:
+            files[i] = f
+
+
+def drop(key, sid):
+    with _staged_lock:
+        files = _staged.get(key, {})
+        if files.pop(sid, None) is None:
+            raise Fail(404, f"no staged attachment `{sid}`")
+        if not files:
+            _staged.pop(key, None)
+    return {"ok": True, "deleted": sid}
+
+
+def smtp_send(account, msg, sender, rcpts):
+    context = ssl.create_default_context()
+    try:
+        host, port = account["smtp"]
+        if port == 465:
+            smtp = smtplib.SMTP_SSL(host, port, context=context, timeout=TIMEOUT)
+        else:
+            smtp = smtplib.SMTP(host, port, timeout=TIMEOUT)
+            smtp.starttls(context=context)
+    except OSError as e:
+        raise Fail(502, f"SMTP server unreachable: {e}")
+    with smtp:
+        try:
+            smtp.login(account["user"], account["password"])
+        except smtplib.SMTPAuthenticationError:
+            raise Fail(401, "SMTP login failed")
+        return smtp.send_message(msg, from_addr=sender, to_addrs=rcpts)
 
 
 def send(account, body, key=None):
@@ -472,8 +522,10 @@ def send(account, body, key=None):
                          "attachments"}
     if extra:
         raise Fail(400, f"unknown field(s): {', '.join(sorted(extra))}")
-    ids = body.get("attachments") or []
-    files = staged(key, ids) if ids else []
+    # Validated even when empty or falsy: a malformed list is an error, not "no attachments".
+    ids = body["attachments"] if "attachments" in body else []
+    if not isinstance(ids, list):
+        raise Fail(400, "`attachments` is an array of ids from POST /attachments")
 
     msg = EmailMessage()
     msg["From"] = sender
@@ -494,28 +546,18 @@ def send(account, body, key=None):
     if refs or reply:
         msg["References"] = " ".join(refs + ([reply] if reply and reply not in refs else []))
     msg.set_content(text)
-    for filename, ctype, data in files:
-        maintype, _, subtype = ctype.partition("/")
-        msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=filename)
 
-    context = ssl.create_default_context()
+    # Taken last, once nothing above can refuse the message, and put back if it does not go.
+    taken = take(key, ids) if ids else []
     try:
-        host, port = account["smtp"]
-        if port == 465:
-            smtp = smtplib.SMTP_SSL(host, port, context=context, timeout=TIMEOUT)
-        else:
-            smtp = smtplib.SMTP(host, port, timeout=TIMEOUT)
-            smtp.starttls(context=context)
-    except OSError as e:
-        raise Fail(502, f"SMTP server unreachable: {e}")
-    with smtp:
-        try:
-            smtp.login(account["user"], account["password"])
-        except smtplib.SMTPAuthenticationError:
-            raise Fail(401, "SMTP login failed")
-        refused = smtp.send_message(msg, from_addr=sender, to_addrs=to + cc + bcc)
-    if ids:
-        unstage(key, ids)
+        for _, (_, filename, ctype, data) in taken:
+            maintype, _, subtype = ctype.partition("/")
+            msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=filename)
+        refused = smtp_send(account, msg, sender, to + cc + bcc)
+    except BaseException:
+        if taken:
+            restore(key, taken)
+        raise
 
     # The copy in Sent is a courtesy: the message has gone, so failing here is not an error.
     saved = None
@@ -609,8 +651,14 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     def body(self):
-        n = int(self.headers.get("Content-Length") or 0)
+        n = self.headers.get("Content-Length") or "0"
+        if not n.isdigit():
+            self.close_connection = True
+            raise Fail(400, "Content-Length is a number")
+        n = int(n)
         if n > MAX_BODY:
+            # Unread, so the connection goes with the answer (see `upload`).
+            self.close_connection = True
             raise Fail(413, "request body too large")
         raw = self.rfile.read(n) if n else b"{}"
         try:
@@ -661,12 +709,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, send(credentials(self.headers), body,
                                         account_key(self.headers[ACCOUNT_HEADER])))
 
+        if m == "DELETE" and len(segs) == 2 and segs[0] == "attachments":
+            credentials(self.headers)
+            return self.reply(200, drop(account_key(self.headers[ACCOUNT_HEADER]), segs[1]))
+
         if not segs or segs[0] != "mailboxes":
             raise Fail(404, "no such endpoint")
+        # The body before anything that can refuse, so that a refusal leaves nothing unread.
+        body = self.body() if m == "POST" else None
         account = credentials(self.headers)
         if not account["imap"]:
             raise Fail(503, "this account has no IMAP server")
-        body = self.body() if m == "POST" else None
         conn = imap_login(account)
         try:
             if m == "GET" and len(segs) == 1:
@@ -708,12 +761,12 @@ class Handler(BaseHTTPRequestHandler):
         except (imaplib.IMAP4.error, smtplib.SMTPException, OSError) as e:
             self.reply(502, {"error": f"{type(e).__name__}: {e}"})
 
-    do_GET = do_POST = do_HEAD = handle_any
+    do_GET = do_POST = do_HEAD = do_DELETE = handle_any
 
     def do_PUT(self):
         self.reply(405, {"error": "method not allowed"})
 
-    do_DELETE = do_PATCH = do_PUT
+    do_PATCH = do_PUT
 
 
 def main():

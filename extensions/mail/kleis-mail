@@ -41,7 +41,14 @@ import urllib.request
 URL = os.environ.get("KLEIS_MAIL_URL", "http://kleis-mail:8025").rstrip("/")
 
 
-def call(method, path, body=None, raw=False, upload=None):
+MAX_ATTACHMENT = 20 << 20
+
+# What a compressed file is (.tar.gz: an x-tar that is gzip-encoded, and the gzip is the file).
+ENCODED = {"gzip": "application/gzip", "bzip2": "application/x-bzip2", "xz": "application/x-xz",
+           "compress": "application/x-compress", "br": "application/x-brotli"}
+
+
+def call(method, path, body=None, raw=False, upload=None, timeout=120):
     data = upload if upload is not None else None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(URL + path, data=data, method=method)
     # A file goes as octet-stream whatever it is, so that kleis reads nothing into it; its real
@@ -51,7 +58,7 @@ def call(method, path, body=None, raw=False, upload=None):
     elif data is not None:
         req.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = resp.read()
             return payload if raw else json.loads(payload)
     except urllib.error.HTTPError as e:
@@ -63,6 +70,11 @@ def call(method, path, body=None, raw=False, upload=None):
         sys.exit(f"kleis-mail: {e.code}: {text}")
     except urllib.error.URLError as e:
         sys.exit(f"kleis-mail: cannot reach {URL}: {e.reason}")
+    except TimeoutError:
+        # The request may still have done its work: a send that timed out may have gone.
+        sys.exit(f"kleis-mail: no answer within {timeout} s; check Sent before trying again")
+    except OSError as e:
+        sys.exit(f"kleis-mail: {URL}: {e}")
 
 
 def box(name):
@@ -87,16 +99,34 @@ def text_arg(args):
 
 def stage(path):
     try:
+        size = os.path.getsize(path)
+        if size > MAX_ATTACHMENT:
+            sys.exit(f"kleis-mail: {path} is {size >> 20} MiB; a file is at most "
+                     f"{MAX_ATTACHMENT >> 20} MiB")
         with open(path, "rb") as f:
             data = f.read()
     except OSError as e:
         sys.exit(f"kleis-mail: cannot read {path}: {e.strerror}")
     name = os.path.basename(path)
     q = {"filename": name}
-    ctype = mimetypes.guess_type(name)[0]
+    ctype, encoding = mimetypes.guess_type(name)
+    ctype = ENCODED.get(encoding, "application/octet-stream") if encoding else ctype
     if ctype:
         q["type"] = ctype
-    return call("POST", "/attachments?" + urllib.parse.urlencode(q), upload=data)["id"]
+    return call("POST", "/attachments?" + urllib.parse.urlencode(q), upload=data,
+                timeout=600)["id"]
+
+
+def unstage(ids):
+    """Drop files staged for a message that did not go, so they do not hold the account's
+    allowance for an hour. Best effort: they expire anyway."""
+    for i in ids:
+        try:
+            req = urllib.request.Request(f"{URL}/attachments/{urllib.parse.quote(i, safe='')}",
+                                         method="DELETE")
+            urllib.request.urlopen(req, timeout=30).close()
+        except (urllib.error.URLError, OSError):
+            pass
 
 
 def main():
@@ -236,9 +266,18 @@ def main():
                 body["references"] = orig["references"] + [orig["message_id"]]
         for k in ("to", "cc", "bcc"):
             body[k] = [x.strip().lower() for x in body.get(k, [])]
-        if a.attach:
-            body["attachments"] = [stage(f) for f in a.attach]
-        out = call("POST", "/send", body)
+        ids = []
+        try:
+            for f in a.attach:
+                ids.append(stage(f))
+            if ids:
+                body["attachments"] = ids
+            out = call("POST", "/send", body, timeout=600 if ids else 120)
+        except SystemExit:
+            # Refused or failed: nothing was sent, so nothing staged for it should linger. (A
+            # send that timed out may have gone; its files then were used up and this is a no-op.)
+            unstage(ids)
+            raise
 
     print(json.dumps(out, indent=1, ensure_ascii=False))
 

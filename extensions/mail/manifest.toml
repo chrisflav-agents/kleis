@@ -105,3 +105,9 @@ emit  = ['operation("send")']
 [[route]]
 match = "POST kleis-mail /attachments"
 emit  = ['operation("attach")']
+
+# Dropping a staged file that will not be sent -- what `kleis-mail` does when a send fails, so
+# that a refused message does not leave its files counting against the account for an hour.
+[[route]]
+match = "DELETE kleis-mail /attachments/{id}"
+emit  = ['operation("attach")']
