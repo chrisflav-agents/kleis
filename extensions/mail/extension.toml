@@ -17,6 +17,7 @@ read_message   = "read messages and their attachments"
 set_flags      = "flag messages"
 move_message   = "move messages between mailboxes"
 send           = "send mail"
+attach         = "stage files to attach to the mail it sends"
 
 [fields.recipient]
 fact   = "recipient"

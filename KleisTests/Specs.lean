@@ -35,7 +35,7 @@ spec secretary
   max_ttl 24h
 
   account mail/christian
-    allow read, flag, move
+    allow read, flag, move, attach
     allow send where recipient all ends_with \"@merten.dev\"
 
   account caldav/christian
@@ -262,6 +262,20 @@ def specTests : IO Unit := do
     (spentOn (send "{\"to\": [\"a@merten.dev\"], \"bcc\": [\"spy@example.org\"], \"text\": \"t\"}")) none
   checkEq "nor as a bare string" (spentOn (send "{\"to\": \"spy@example.org\", \"text\": \"t\"}")) none
   checkEq "and sends nothing with no recipient" (spentOn (send "{\"subject\": \"s\", \"text\": \"t\"}")) none
+  let stage (body : String) (ctype : String := "application/octet-stream") :=
+    choose reg tok "POST" "kleis-mail" "/attachments?filename=report.pdf&type=application%2Fpdf" body
+      (some ctype)
+  checkEq "stages a file, whose bytes nothing reads"
+    (spentOn (stage "%PDF-1.4\n\x01\x02 not json {")) (some "mail/christian")
+  checkEq "sends it within merten.dev"
+    (spentOn (send "{\"to\": [\"a@merten.dev\"], \"text\": \"t\", \"attachments\": [\"x\"]}"))
+    (some "mail/christian")
+  checkEq "and not outside it, attachment or not"
+    (spentOn (send "{\"to\": [\"a@example.org\"], \"text\": \"t\", \"attachments\": [\"x\"]}")) none
+  checkEq "a file called JSON that is not is refused, not passed unread"
+    (spentOn (stage "%PDF-1.4" "application/json")) none
+  checkEq "drops a staged file"
+    (spentOn (choose reg tok "DELETE" "kleis-mail" "/attachments/abc")) (some "mail/christian")
   checkEq "reads the calendar"
     (spentOn (choose reg tok "PROPFIND" "dav.example.org" "/")) (some "caldav/christian")
   checkEq "writes an event in its calendar"
@@ -274,6 +288,25 @@ def specTests : IO Unit := do
     (match choose reg tok "GET" "zulip.home.example" "/api/v1/users/me" with
      | .error e => (e.splitOn "no account for `zulip`").length > 1
      | .ok _ => false)
+
+  group "attaching is granted apart from sending"
+  let clerkReg ← registryWith ["
+spec clerk
+  max_ttl 1h
+  account mail/christian
+    allow send
+"]
+  let clerk ← match specToken ["clerk"] with
+    | .ok t => pure t
+    | .error e => throw (IO.userError e)
+  checkEq "sends"
+    (spentOn (choose clerkReg clerk "POST" "kleis-mail" "/send"
+      "{\"to\": [\"a@example.org\"], \"text\": \"t\"}" (some "application/json"))) (some "mail/christian")
+  checkEq "but stages nothing without `attach`"
+    (spentOn (choose clerkReg clerk "POST" "kleis-mail" "/attachments?filename=a.pdf" "%PDF"
+      (some "application/octet-stream"))) none
+  checkEq "nor drops one"
+    (spentOn (choose clerkReg clerk "DELETE" "kleis-mail" "/attachments/abc")) none
 
   group "a compiled grant cannot be reached without its spec"
   let byName ← match specToken [] ["secretary/mail/christian"] with
