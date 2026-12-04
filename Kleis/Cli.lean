@@ -446,6 +446,7 @@ def cmdCheck (args : Args) : IO Unit := do
     say ""
   match outcome.decision with
   | .allow i => say s!"ALLOW (grant {choice.grant.name}, policy {i})"
+  | .approve i => say s!"APPROVE (grant {choice.grant.name}, policy {i}): held until a person approves it"
   | .deny _ _ => do
     say s!"DENY {choice.reason}"
     IO.Process.exit 1

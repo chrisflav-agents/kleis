@@ -95,8 +95,8 @@ def candidates (registry : Service.Registry) (token : Biscuit) (manifest : Servi
 
 /-- What deciding among several grants came to. -/
 structure Choice where
-  /-- The grant whose outcome this is: the one that allowed, or the first one
-  tried when none did. -/
+  /-- The grant whose outcome this is: the one that allowed or held the request, or the first
+  one tried when none did. -/
   grant : Grant
   /-- That grant's outcome. -/
   outcome : Outcome
@@ -107,6 +107,7 @@ structure Choice where
 why each grant refused it when there was more than one. -/
 def Choice.reason (c : Choice) : String :=
   if c.outcome.allowed then s!"allowed by grant `{c.grant.name}`, " ++ c.outcome.reason
+  else if c.outcome.held then s!"held by grant `{c.grant.name}`, " ++ c.outcome.reason
   else match c.refusals with
   | [] => c.outcome.reason
   | [(_, o)] => o.reason
@@ -116,7 +117,11 @@ def Choice.reason (c : Choice) : String :=
         s!"grant `{g.name}`: " ++ o.reason ++ (if o.reason.endsWith "\n" then "" else "\n"))
 
 /-- Try each grant in turn; the first to allow decides.  The list must not be
-empty, which `candidates` guarantees. -/
+empty, which `candidates` guarantees.
+
+A grant whose `approve` policy matched decides as well: the request is held, and a later grant
+that would have allowed it outright is not asked.  The token's own order says which grant
+speaks for a request, and a grant that wants a person's yes for it has said so. -/
 def choose (grants : List Grant) (input : Grant → Input) : Choice :=
   let rec go (rest : List Grant) (refusals : List (Grant × Outcome)) : Choice :=
     match rest with
@@ -126,7 +131,7 @@ def choose (grants : List Grant) (input : Grant → Input) : Choice :=
       | [] => { grant := default, outcome := run (input default), refusals := [] }
     | g :: gs =>
       let o := run (input g)
-      if o.allowed then { grant := g, outcome := o, refusals := refusals.reverse }
+      if o.decided then { grant := g, outcome := o, refusals := refusals.reverse }
       else go gs ((g, o) :: refusals)
   go grants []
 

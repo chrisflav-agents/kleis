@@ -75,5 +75,11 @@ def decode? (s : String) : Option Bytes := do
   let bytes ← go vals [] (vals.length + 1)
   pure ⟨bytes.toArray⟩
 
+/-- Decode base64url, as WebAuthn and JSON Web Tokens write it: `-` and `_` for `+` and `/`,
+padding optional. -/
+def decodeUrl? (s : String) : Option Bytes :=
+  if s.any (fun c => c == '+' || c == '/') then none
+  else decode? (s.map fun c => if c == '-' then '+' else if c == '_' then '/' else c)
+
 end Base64
 end Kleis

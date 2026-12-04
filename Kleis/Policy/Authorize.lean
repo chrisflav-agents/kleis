@@ -1,6 +1,7 @@
 import Kleis.Policy.Grant
 import Kleis.Policy.Externs
 import Kleis.Facts.Flatten
+import Kleis.Approval.Binding
 
 /-!
 # The decision
@@ -100,6 +101,9 @@ structure Input where
 inductive Decision where
   /-- An `allow` policy at this index matched and every check passed. -/
   | allow (policy : Nat)
+  /-- An `approve` policy at this index matched and every check passed: the request may be
+  sent once a person has approved it, and not before. -/
+  | approve (policy : Nat)
   /-- Refused, with a reason fit to be quoted back to the client. -/
   | deny (reason : String) (failedChecks : List String)
   deriving Repr, Inhabited
@@ -130,6 +134,43 @@ structure AuthorizedRequest where
   that mints per owner mints for. -/
   owner : Option String
 
+/-- A request an `approve` policy matched: everything an `AuthorizedRequest` would carry,
+kept where nothing can get at it except `release`, which wants a verified tap over the
+request's bytes (`Approval.Confirmed`).
+
+The constructor and the field are private, so the only way from a held request to one that
+can be sent is through `release`. -/
+structure PendingRequest where
+  private mk ::
+  private authorized : AuthorizedRequest
+
+/-- The request that is held. -/
+def PendingRequest.request (p : PendingRequest) : Model.Request := p.authorized.request
+
+/-- The grant whose `approve` policy matched. -/
+def PendingRequest.grant (p : PendingRequest) : Grant := p.authorized.grant
+
+/-- The index of that policy. -/
+def PendingRequest.policy (p : PendingRequest) : Nat := p.authorized.policy
+
+/-- The manifest that interpreted the request. -/
+def PendingRequest.manifest (p : PendingRequest) : Service.Manifest := p.authorized.manifest
+
+/-- The credential the grant chose. -/
+def PendingRequest.credential (p : PendingRequest) : Option String := p.authorized.credential
+
+/-- Release a held request on a verified approval of exactly its bytes.
+
+The approval must say `approve`, and the digest the tap signed must be the digest of the
+request this decision is about — which is the request that will be sent.  A tap over another
+request, or over these bytes as they were before something changed them, releases nothing. -/
+def PendingRequest.release (p : PendingRequest) (c : Approval.Confirmed) :
+    Except String AuthorizedRequest :=
+  if c.action != .approve then .error "the tap was a denial, not an approval"
+  else if c.digest != Approval.digest p.authorized.request then
+    .error "the tap approved other bytes than the request held"
+  else .ok p.authorized
+
 /-- Everything a decision produced, for the audit log and for the client. -/
 structure Outcome where
   /-- What was decided. -/
@@ -140,6 +181,8 @@ structure Outcome where
   revocationIds : List String
   /-- The authorization, when there was one. -/
   authorized : Option AuthorizedRequest
+  /-- The request held for approval, when an `approve` policy decided. -/
+  pending : Option PendingRequest := none
 
 /-- Render the failed checks of a token error, for a message the bearer can
 act on. -/
@@ -260,19 +303,31 @@ def run (i : Input) : Outcome :=
         let contributed := i.manifest.contribute i.request i.body.value? ++ i.remembered
         let resources := i.manifest.resourcesOf contributed
         let credential := i.grant.chooseCredential resources (derivedCredentials dump)
-        { decision := .allow policy
-          facts, revocationIds
-          authorized := some (AuthorizedRequest.mk i.request i.manifest i.grant policy
-            (i.manifest.gatesResponse i.request i.body.value?) credential (i.manifest.ownerOf contributed)) }
+        let authorized := AuthorizedRequest.mk i.request i.manifest i.grant policy
+          (i.manifest.gatesResponse i.request i.body.value?) credential (i.manifest.ownerOf contributed)
+        if i.grant.approvals.contains policy then
+          { decision := .approve policy, facts, revocationIds, authorized := none
+            pending := some ⟨authorized⟩ }
+        else
+          { decision := .allow policy, facts, revocationIds, authorized := some authorized }
 
-/-- Was this allowed? -/
+/-- Was this allowed outright? -/
 def Outcome.allowed (o : Outcome) : Bool :=
-  match o.decision with | .allow _ => true | .deny _ _ => false
+  match o.decision with | .allow _ => true | _ => false
+
+/-- Was this held for approval? -/
+def Outcome.held (o : Outcome) : Bool :=
+  match o.decision with | .approve _ => true | _ => false
+
+/-- Did a policy other than the final `deny` decide — allowed, or held for approval?  The
+first grant of a token's for which this holds is the one that decides (`Policy.choose`). -/
+def Outcome.decided (o : Outcome) : Bool := o.allowed || o.held
 
 /-- The reason a request was refused, for the body of the `403`. -/
 def Outcome.reason (o : Outcome) : String :=
   match o.decision with
   | .allow i => s!"allowed by policy {i}"
+  | .approve i => s!"held for approval by policy {i}"
   | .deny r checks =>
     if checks.isEmpty then r
     else r ++ "\n" ++ String.join (checks.map fun c => s!"  failed: {c}\n")
