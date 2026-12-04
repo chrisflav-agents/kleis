@@ -1,4 +1,4 @@
-import Kleis.Proxy.Forward
+import Kleis.Proxy.Approvals
 import Kleis.Token.Mint
 import Kleis.Narrow
 import Kleis.Card
@@ -19,6 +19,8 @@ POST /.kleis/v1/derive    an issuer's credential: make a task token from a spec 
 POST /.kleis/v1/revoke    an issuer's credential: revoke a token it minted or derived
 GET  /.kleis/v1/setup     any valid token: what a sandbox needs to use it
 GET  /.kleis/v1/card      any valid token: what it lets its bearer do, in prose
+GET  /.kleis/v1/approvals[/<id>]   any valid token: its own requests held for approval
+DELETE /.kleis/v1/approvals/<id>   any valid token: withdraw one of them, still pending
 ```
 
 ## Task tokens
@@ -299,7 +301,10 @@ def handleAdmin (ctx : Context) (client : Net.Stream) (wire : Http.Request) (res
                   | other => other)
                 facts := [], credential := none, status := some 200 }
             respondJson client 200 answer
-  | _, _ => respondError client 404 s!"no such endpoint `{wire.method} {path}`"
+  | method, _ =>
+    if path == "/.kleis/v1/approvals" || path.startsWith "/.kleis/v1/approvals/" then
+      handleApprovalApi ctx client method path token
+    else respondError client 404 s!"no such endpoint `{wire.method} {path}`"
 
 end Proxy
 end Kleis

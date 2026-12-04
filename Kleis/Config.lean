@@ -109,6 +109,9 @@ structure ApprovalConfig where
   /-- Whether a tap must also verify the approver (a PIN or a fingerprint), not only see them
   touch the key. -/
   requireUserVerification : Bool := false
+  /-- Whether a key whose credential may be synced to other devices — a passkey, backup
+  eligible — may be enrolled.  Off: an approval is a tap on a hardware key. -/
+  allowSyncedKeys : Bool := false
   /-- A command run for every request held, with a JSON description of it on standard input —
   the link to the approval page among it — for something that tells the approver: a Zulip
   message, a push notification.  Empty for none; the daemon logs a line either way. -/
@@ -251,6 +254,7 @@ def Config.ofToml (source : String) : Except String Config := do
     maxBody := ((a.int? "max_body").getD (10 * 1024 * 1024)).toNat
     maxResult := ((a.int? "max_result").getD (1024 * 1024)).toNat
     requireUserVerification := (a.bool? "require_user_verification").getD false
+    allowSyncedKeys := (a.bool? "allow_synced_keys").getD false
     notify := (a.arr? "notify").filterMap Json.asString? }
   if approvals.ttl == 0 then throw "`approvals.ttl` must be positive"
   pure {

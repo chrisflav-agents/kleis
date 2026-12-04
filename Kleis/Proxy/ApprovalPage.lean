@@ -1,0 +1,218 @@
+import Kleis.Config
+import Kleis.Approval.Held
+import LeanBiscuit.Util.Time
+
+/-!
+# The approver's pages
+
+Two pages, served by kleisd itself with no external resources: the page an approver opens for
+a held request, and the page a key is enrolled on.  Each is one HTML document with its script
+inline, allowed by a nonce in the `Content-Security-Policy` and by nothing else.
+
+Everything on the approval page that comes from the request is HTML-escaped — a recipient, a
+subject, a header a bearer chose — because what is shown is what the approver decides on, and
+a request able to rewrite the page around it could show one thing and be another.  The data the
+script needs (the id, the challenges, the registered keys) is hexadecimal or base64url and is
+put in a JSON block the script reads, never into the script itself.
+-/
+
+namespace Kleis
+namespace Proxy
+
+open LeanBiscuit
+
+/-- The user handle every approver key is created with.  kleis has one approver role, not
+accounts; who approved is the key's enrolled name. -/
+def enrolUserHandle : Bytes := Bytes.ofString "kleis-approver"
+
+/-- Escape text for HTML. -/
+def htmlEscape (s : String) : String :=
+  s.foldl (fun acc c => acc ++ match c with
+    | '&' => "&amp;" | '<' => "&lt;" | '>' => "&gt;" | '"' => "&quot;" | '\'' => "&#39;"
+    | c => c.toString) ""
+
+/-- JSON for a `<script type="application/json">` block: `<` written as `<`, so that
+nothing in it can end the block. -/
+def scriptJson (j : Json) : String := (Json.render j).replace "<" "\\u003c"
+
+/-- A time, as an approver reads it. -/
+def showTime (t : Nat) : String := (Time.formatRfc3339 t).getD (toString t)
+
+/-- The style both pages share. -/
+def pageStyle : String := "
+body { font: 15px/1.45 system-ui, sans-serif; max-width: 52rem; margin: 2rem auto; padding: 0 1rem; color: #1b1b1b; }
+h1 { font-size: 1.3rem; }
+table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
+th { text-align: left; vertical-align: top; padding: .35rem .8rem .35rem 0; white-space: nowrap; color: #555; font-weight: 600; }
+td { padding: .35rem 0; }
+pre { margin: 0; white-space: pre-wrap; word-break: break-word; font: 13px/1.4 ui-monospace, monospace; background: #f4f4f4; padding: .4rem .5rem; border-radius: 4px; }
+.meta td, .meta th { font-size: 13px; }
+button { font-size: 1rem; padding: .6rem 1.2rem; margin-right: .8rem; border-radius: 6px; border: 1px solid #888; cursor: pointer; }
+#approve { background: #1d6b2c; color: white; border-color: #1d6b2c; }
+#deny { background: #fff; color: #8a1c1c; border-color: #8a1c1c; }
+#status { margin-top: 1rem; font-weight: 600; }
+.state { display: inline-block; padding: .1rem .5rem; border-radius: 4px; background: #eee; }
+"
+
+/-- The script's helpers: base64url both ways. -/
+def scriptHelpers : String := "
+const b64u = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4)), c => c.charCodeAt(0));
+const enc = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+const say = t => { document.getElementById('status').textContent = t; };
+"
+
+/-- A page, from its title, body and script. -/
+def htmlPage (nonce title body script : String) : String :=
+  s!"<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
+    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+    <title>{htmlEscape title}</title><style>{pageStyle}</style></head>\n<body>\n{body}\n\
+    {if script.isEmpty then "" else s!"<script nonce=\"{nonce}\">{scriptHelpers}{script}</script>"}\n\
+    </body></html>\n"
+
+/-- What an unknown approval id gets. -/
+def notFoundPage (nonce : String) : String :=
+  htmlPage nonce "kleis: no such approval" "<h1>No such approval</h1><p>The link is wrong, \
+    or the approval was never made.</p>" ""
+
+/-- The script of the approval page. -/
+def approvalScript : String := "
+const d = JSON.parse(document.getElementById('data').textContent);
+async function act(action) {
+  for (const b of document.querySelectorAll('button')) b.disabled = true;
+  say('Touch your security key to ' + action + '…');
+  try {
+    const cred = await navigator.credentials.get({ publicKey: {
+      challenge: b64u(d.challenges[action]), rpId: d.rpId, timeout: 120000,
+      userVerification: d.uv ? 'required' : 'discouraged',
+      allowCredentials: d.keys.map(k => ({ type: 'public-key', id: b64u(k) })) } });
+    const r = cred.response;
+    say('Checking…');
+    const res = await fetch(location.pathname, { method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action, credential_id: enc(cred.rawId),
+        client_data: enc(r.clientDataJSON), authenticator_data: enc(r.authenticatorData),
+        signature: enc(r.signature), user_handle: r.userHandle ? enc(r.userHandle) : null }) });
+    const j = await res.json();
+    if (!res.ok) { say('Refused: ' + j.error); for (const b of document.querySelectorAll('button')) b.disabled = false; return; }
+    let text = 'Done: the request is ' + j.status + '.';
+    if (j.result && j.result.status) text += ' The origin answered ' + j.result.status + '.';
+    if (j.result && j.result.error) text += ' ' + j.result.error;
+    say(text);
+  } catch (e) {
+    say('Not done: ' + e);
+    for (const b of document.querySelectorAll('button')) b.disabled = false;
+  }
+}
+document.getElementById('approve')?.addEventListener('click', () => act('approve'));
+document.getElementById('deny')?.addEventListener('click', () => act('deny'));
+"
+
+/-- The page an approver opens for a held request. -/
+def approvalPageHtml (config : Config) (h : Approval.Held) (approvers : List Approval.Approver)
+    (nonce : String) : String :=
+  let row (label value : String) :=
+    s!"<tr><th>{htmlEscape label}</th><td><pre>{htmlEscape value}</pre></td></tr>"
+  let summary := String.join (h.summary.map fun (l, v) => row l v)
+  let details := String.join ([
+      ("approval", h.id), ("status", h.status.name), ("service", h.service),
+      ("grant", s!"{h.grant} (policy {h.policy})"),
+      ("credential", h.credential.getD "(none)"),
+      ("bearer", h.bearer), ("from", h.clientIp), ("held", showTime h.created),
+      ("expires", showTime h.expires), ("request digest", h.digest)] ++
+      (match h.decidedBy, h.decidedAt with
+        | some who, some at_ => [("decided", s!"{who}, {showTime at_}")]
+        | _, _ => []) ++
+      (match h.result with
+        | some r => [("result", (match r.status with
+            | some s => s!"the origin answered {s}" | none => "not sent") ++
+            (match r.error with | some e => s!": {e}" | none => ""))]
+        | none => [])
+    |>.map fun (l, v) => s!"<tr><th>{htmlEscape l}</th><td>{htmlEscape v}</td></tr>")
+  let pending := h.status == .pending
+  let digest := (Bytes.ofHex? h.digest).getD ByteArray.empty
+  let data : Json := .obj [
+    ("id", .str h.id), ("rpId", .str config.approvalRpId),
+    ("uv", .bool config.approvals.requireUserVerification),
+    ("keys", .arr (approvers.map fun a => .str (Base64.encodeUrl a.credentialId))),
+    ("challenges", .obj [
+      ("approve", .str (Base64.encodeUrl (Approval.challenge h.id .approve digest))),
+      ("deny", .str (Base64.encodeUrl (Approval.challenge h.id .deny digest)))])]
+  let actions :=
+    if !pending then s!"<p>This request is <span class=\"state\">{h.status.name}</span>; there is nothing to decide.</p>"
+    else if approvers.isEmpty then
+      "<p><strong>No key is enrolled to approve.</strong> Run <code>kleis approver enrol --name …</code> \
+      on the daemon's host and open the link it prints.</p>"
+    else
+      "<p>Approving sends exactly the request above, once. Your security key signs a challenge \
+      computed from these bytes; a tap here approves nothing else.</p>\
+      <button id=\"approve\">Approve with security key</button>\
+      <button id=\"deny\">Deny with security key</button><div id=\"status\"></div>"
+  let body := s!"<h1>Approve this request?</h1>\n\
+    <p>An agent's request was held by the grant <strong>{htmlEscape h.grant}</strong> until a person \
+    approves it. It has not been sent.</p>\n\
+    <table>{summary}</table>\n{actions}\n<h2>Details</h2>\n<table class=\"meta\">{details}</table>\n\
+    <script type=\"application/json\" id=\"data\">{scriptJson data}</script>"
+  htmlPage nonce s!"kleis: approve {h.request.method} {h.request.authority}{h.request.path}?" body
+    (if pending && !approvers.isEmpty then approvalScript else "")
+
+/-- The script of the enrolment page.  The challenge is computed here from the code exactly as
+`Approval.enrolChallenge` computes it: SHA-256 over the length-prefixed domain tag and code. -/
+def enrolScript : String := "
+const d = JSON.parse(document.getElementById('data').textContent);
+const code = decodeURIComponent(location.hash.slice(1));
+const utf8 = s => new TextEncoder().encode(s);
+function field(bytes) {
+  const out = new Uint8Array(8 + bytes.length);
+  let n = bytes.length;
+  for (let i = 7; i >= 0; i--) { out[i] = n % 256; n = Math.floor(n / 256); }
+  out.set(bytes, 8);
+  return out;
+}
+async function enrol() {
+  if (!code) { say('This link has no enrolment code; use the link `kleis approver enrol` printed.'); return; }
+  document.getElementById('enrol').disabled = true;
+  const a = field(utf8('kleis enrol v1')), b = field(utf8(code));
+  const joined = new Uint8Array(a.length + b.length); joined.set(a); joined.set(b, a.length);
+  const challenge = new Uint8Array(await crypto.subtle.digest('SHA-256', joined));
+  say('Touch your security key…');
+  try {
+    const cred = await navigator.credentials.create({ publicKey: {
+      challenge, rp: { id: d.rpId, name: 'kleis approvals' },
+      user: { id: b64u(d.userHandle), name: 'kleis approver', displayName: 'kleis approver' },
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -8 }],
+      authenticatorSelection: { authenticatorAttachment: 'cross-platform', residentKey: 'discouraged',
+        userVerification: d.uv ? 'required' : 'discouraged' },
+      excludeCredentials: d.keys.map(k => ({ type: 'public-key', id: b64u(k) })),
+      attestation: 'none', timeout: 120000 } });
+    const r = cred.response;
+    const res = await fetch(location.pathname, { method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code, client_data: enc(r.clientDataJSON),
+        attestation_object: enc(r.attestationObject),
+        transports: r.getTransports ? r.getTransports() : [] }) });
+    const j = await res.json();
+    say(res.ok ? ('Enrolled as ' + j.enrolled + ' (key ' + j.key.slice(0, 16) + '…).') : ('Refused: ' + j.error));
+  } catch (e) {
+    say('Not enrolled: ' + e);
+    document.getElementById('enrol').disabled = false;
+  }
+}
+document.getElementById('enrol').addEventListener('click', enrol);
+"
+
+/-- The enrolment page. -/
+def enrolPage (config : Config) (keys : List Approval.Approver) (nonce : String) : String :=
+  let data : Json := .obj [
+    ("rpId", .str config.approvalRpId), ("uv", .bool config.approvals.requireUserVerification),
+    ("userHandle", .str (Base64.encodeUrl enrolUserHandle)),
+    ("keys", .arr (keys.map fun a => .str (Base64.encodeUrl a.credentialId)))]
+  let body := s!"<h1>Enrol a security key</h1>\n\
+    <p>The key enrolled here may approve requests that kleis holds for approval \
+    (relying party <code>{htmlEscape config.approvalRpId}</code>). The enrolment code in this link \
+    works once.</p>\n\
+    <button id=\"enrol\">Enrol security key</button><div id=\"status\"></div>\n\
+    <script type=\"application/json\" id=\"data\">{scriptJson data}</script>"
+  htmlPage nonce "kleis: enrol a security key" body enrolScript
+
+end Proxy
+end Kleis

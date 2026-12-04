@@ -283,6 +283,10 @@ def handleConnection (ctx : Context) (client : Net.Stream) (clientIp : String) :
   | none => return ()
   | some (wire, rest) =>
     let requestId ← ctx.nextRequestId
+    -- The approver's pages present no token: a tap on a registered key is what decides
+    -- there (`Kleis.Proxy.Approvals`).  Only origin-form targets, which nothing proxied uses.
+    if isApprovalUiTarget wire.target then
+      return ← handleApprovalUi ctx client wire rest clientIp
     match bearerFrom? wire.headers with
     | none =>
       -- Both schemes are offered.  `Bearer` is what a person would write by

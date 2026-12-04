@@ -62,7 +62,11 @@ import Kleis.Config
 import Kleis.Audit
 import Kleis.Proxy.Context
 import Kleis.Proxy.Body
+import Kleis.Approval.Held
+import Kleis.Approval.Store
 import Kleis.Proxy.Forward
+import Kleis.Proxy.ApprovalPage
+import Kleis.Proxy.Approvals
 import Kleis.Proxy.Admin
 import Kleis.Proxy.Session
 import Kleis.Proxy.Listener
