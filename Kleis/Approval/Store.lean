@@ -1,0 +1,209 @@
+import Kleis.Approval.Held
+import Kleis.Store
+import Std.Sync.Mutex
+
+/-!
+# Where approvals are kept
+
+```
+$data/approvals/<id>.json            one held request, owner-only
+$data/approvals/enrol/<hash>.json    a pending enrolment, by the SHA-256 of its code
+$data/approvers.json                 the keys that may approve
+```
+
+Every change to a held request goes through `transition`, which reads the record, applies a
+pure step and writes it back under one process-wide lock.  The step that sends a request —
+`pending` to `approved` — is one of these, so two taps racing for one request cannot both get
+past it: the second reads `approved` and is refused.  That, and writing `approved` before
+anything is sent, is what "exactly once" stands on; the daemon is the only writer.
+-/
+
+namespace Kleis
+namespace Approval
+
+open LeanBiscuit
+
+/-- The one lock every change to an approval record is made under. -/
+initialize lock : Std.Mutex Unit ← Std.Mutex.new ()
+
+/-- Where held requests are kept. -/
+def dir : IO System.FilePath := do return (← Dirs.data) / "approvals"
+
+/-- Where pending enrolments are kept. -/
+def enrolDir : IO System.FilePath := do return (← dir) / "enrol"
+
+/-- The registered keys. -/
+def approversFile : IO System.FilePath := do return (← Dirs.data) / "approvers.json"
+
+/-- Whether a string is an approval id: 32 lowercase hexadecimal digits.  Checked before an
+id from a URL is made into a path. -/
+def validId (id : String) : Bool :=
+  id.length == 32 && id.all fun c => ('0' ≤ c && c ≤ '9') || ('a' ≤ c && c ≤ 'f')
+
+/-- A fresh approval id. -/
+def freshId : IO String := Store.randomId 16
+
+/-- The file of an approval. -/
+def fileOf (id : String) : IO System.FilePath := do return (← dir) / s!"{id}.json"
+
+/-- Write a record. -/
+def save (h : Held) : IO Unit := do
+  Store.writeSecret (← fileOf h.id) (Bytes.ofString (Json.render h.toJson))
+
+/-- Read a record, if there is one by that id. -/
+def load? (id : String) : IO (Option Held) := do
+  if !validId id then return none
+  match ← Store.read? (← fileOf id) with
+  | none => return none
+  | some text =>
+    match Json.parse text >>= Held.ofJson with
+    | .ok h => return some h
+    | .error e => throw (IO.userError s!"the approval record {id} does not read: {e}")
+
+/-- Every record, oldest first. -/
+def list : IO (List Held) := do
+  let files ← Store.listFiles (← dir) "json"
+  let mut out : Array Held := #[]
+  for f in files do
+    if let some text ← Store.read? f then
+      if let .ok h := Json.parse text >>= Held.ofJson then out := out.push h
+  return (out.qsort (fun a b => a.created < b.created)).toList
+
+/-- Change a record: read it, apply `step`, write what it returns — all under `lock`.  `none`
+if there is no such record; the step's error, with nothing written, if it refuses. -/
+def transition (id : String) (step : Held → Except String Held) :
+    IO (Option (Except String Held)) :=
+  lock.atomically do
+    match ← load? id with
+    | none => return none
+    | some h =>
+      match step h with
+      | .error e => return some (.error e)
+      | .ok h' =>
+        save h'
+        return some (.ok h')
+
+/-- Write a new record, under the lock. -/
+def create (h : Held) : IO Unit := lock.atomically (save h)
+
+/-- A pending record whose time has passed becomes `expired`.  Returns the record as it now
+stands, and whether this call expired it (so the caller audits that once). -/
+def expireIfDue (id : String) (now : Nat) : IO (Option (Held × Bool)) := do
+  match ← load? id with
+  | none => return none
+  | some h =>
+    if h.status != .pending || !h.expiredAt now then return some (h, false)
+    match ← transition id (fun h =>
+        if h.status == .pending && h.expiredAt now then .ok { h with status := .expired }
+        else .error "no longer pending") with
+    | some (.ok h') => return some (h', true)
+    | _ => return (← load? id).map (·, false)
+
+/-- What a record interrupted mid-send says. -/
+def interrupted : String :=
+  "kleisd stopped while this request was being sent; whether the origin acted on it \
+  is unknown, and it is not sent again"
+
+/-- On startup: a record left `approved` was being sent when the daemon stopped, and whether
+the origin acted on it is unknown.  It is marked `failed` with that said, never sent again.
+Returns the ids marked. -/
+def recoverInterrupted : IO (List String) := do
+  let mut marked : List String := []
+  for h in ← list do
+    if h.status == .approved then
+      let _ ← transition h.id fun h =>
+        if h.status != .approved then .error "moved on"
+        else
+          let r : Result := { error := some interrupted }
+          .ok { h with status := .failed, result := some r }
+      marked := h.id :: marked
+  return marked.reverse
+
+/-! ## Approvers -/
+
+/-- The registered keys. -/
+def loadApprovers : IO (List Approver) := do
+  match ← Store.read? (← approversFile) with
+  | none => return []
+  | some text =>
+    match Json.parse text with
+    | .ok (.arr items) =>
+      items.mapM fun j => match Approver.ofJson j with
+        | .ok a => pure a
+        | .error e => throw (IO.userError s!"approvers.json: {e}")
+    | .ok _ => throw (IO.userError "approvers.json is not an array")
+    | .error e => throw (IO.userError s!"approvers.json does not read: {e}")
+
+/-- Write the registered keys. -/
+def saveApprovers (as : List Approver) : IO Unit := do
+  Store.writeSecret (← approversFile) (Bytes.ofString (Json.render (.arr (as.map (·.toJson)))))
+
+/-- Replace one approver's record — its signature counter, after a tap — under the lock. -/
+def updateApprover (a : Approver) : IO Unit :=
+  lock.atomically do
+    let as ← loadApprovers
+    saveApprovers (as.map fun b => if b.credentialId == a.credentialId then a else b)
+
+/-- Add an approver, under the lock.  A credential id already registered is refused. -/
+def addApprover (a : Approver) : IO (Except String Unit) :=
+  lock.atomically do
+    let as ← loadApprovers
+    if as.any (·.credentialId == a.credentialId) then
+      return .error "this key is already registered"
+    saveApprovers (as ++ [a])
+    return .ok ()
+
+/-- Remove approvers by name or by credential id (hex, or a prefix of it at least eight long).
+Returns those removed. -/
+def removeApprovers (which : String) : IO (List Approver) :=
+  lock.atomically do
+    let as ← loadApprovers
+    let hit (a : Approver) := a.name == which ||
+      (which.length ≥ 8 && a.idHex.startsWith which)
+    saveApprovers (as.filter (!hit ·))
+    return as.filter hit
+
+/-! ## Enrolment
+
+A key is registered through a page served by kleisd, which needs a code that only the operator
+can make: `kleis approver enrol --name …` writes one, by its hash, with an expiry, and prints
+the link.  The code is the registration's challenge (`enrolChallenge`), so the page's
+registration is bound to it, and it is consumed by the first registration that names it. -/
+
+/-- The file of an enrolment code. -/
+def enrolFileOf (code : String) : IO System.FilePath := do
+  return (← enrolDir) / s!"{Bytes.toHex (Sha256.hash (Bytes.ofString code))}.json"
+
+/-- Make an enrolment code for a key to be called `name`, valid for `ttl` seconds. -/
+def createEnrolment (name : String) (ttl : Nat) : IO String := do
+  let code ← Store.randomId 24
+  let now ← Store.now
+  Store.writeSecret (← enrolFileOf code) (Bytes.ofString (Json.render (.obj
+    [("name", .str name), ("expires", .num (toString (now + ttl)))])))
+  return code
+
+/-- The name an enrolment code was made for, if it is pending and unexpired — without
+consuming it. -/
+def peekEnrolment (code : String) : IO (Except String String) := do
+  if code.isEmpty || code.length > 128 then return .error "no such enrolment code"
+  match ← Store.read? (← enrolFileOf code) with
+  | none => return .error "no such enrolment code, or it was used"
+  | some text =>
+    match Json.parse text with
+    | .error _ => return .error "the enrolment record does not read"
+    | .ok j =>
+      if ((j.int? "expires").getD 0).toNat ≤ (← Store.now) then
+        return .error "the enrolment code has expired; make another"
+      return .ok ((j.str? "name").getD "approver")
+
+/-- Consume an enrolment code: the name it was made for, once. -/
+def takeEnrolment (code : String) : IO (Except String String) :=
+  lock.atomically do
+    match ← peekEnrolment code with
+    | .error e => return .error e
+    | .ok name =>
+      IO.FS.removeFile (← enrolFileOf code)
+      return .ok name
+
+end Approval
+end Kleis

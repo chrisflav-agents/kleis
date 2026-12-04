@@ -4,6 +4,7 @@ import Kleis.Credential.Secret
 import Kleis.Http.Writer
 import Kleis.Net.Client
 import Kleis.Policy.Select
+import Kleis.Approval.Store
 
 /-!
 # One request, end to end
@@ -320,6 +321,167 @@ private def forwardBlind (ctx : Context) (job : Job) (bare : Model.Request)
   if ctx.config.audit then ctx.audit.append { record with status }
   return more
 
+/-- Attach the credential an authorization chose, and return the request as it is to be sent
+with the credential's name and fingerprint for the audit record.  This is the only place a
+secret is read, and it needs the value the authorizer produced. -/
+def attachCredential (ctx : Context) (manifest : Service.Manifest) (grant : Policy.Grant)
+    (request : Model.Request) (authorized : Policy.AuthorizedRequest) :
+    IO (Model.Request × Option (String × String)) := do
+  match authorized.credential with
+  | some credentialName =>
+    if request.scheme != "https" && !manifest.credential.allowPlaintext then
+      throw (IO.userError s!"the credential `{credentialName}` is only sent over https")
+    if manifest.mayCredentialReach request.host then do
+      let declared ← ctx.declared.get
+      let some credentialRecord ← match declared.find? (·.name == credentialName) with
+          | some r => pure (some r)
+          | none => Credential.load? credentialName
+        | throw (IO.userError (Policy.Rejection.noCredential credentialName).toString)
+      -- A grant naming a credential of another service — a typo in a route — must
+      -- not send, say, a cloud key to GitHub.
+      if credentialRecord.service != manifest.name then
+        throw (IO.userError s!"the credential `{credentialName}` is for `{credentialRecord.service}`, not `{manifest.name}`")
+      let secret ← Credential.resolve ctx.credentials ctx.clientCtx credentialRecord
+        grant.narrow
+        authorized.owner
+      match Credential.bind authorized secret with
+      | .ok r => pure (r, some (credentialName, secret.fingerprint))
+      | .error e => throw (IO.userError e.toString)
+    else
+      -- A host the manifest claims but the credential is not bound to is
+      -- proxied without it, rather than refused: the request is still the
+      -- client's to make, it just does not get to spend anything.
+      pure (Credential.stripOnly authorized, none)
+  -- A grant that chose no credential for this request — an anonymous
+  -- grant, or a route to none — forwards what the client sent, minus
+  -- anything that could carry a credential of its own.
+  | none => pure (Credential.stripOnly authorized, none)
+
+/-! ## Holding a request for approval -/
+
+/-- The page an approver opens for a held request. -/
+def approvalPage (ctx : Context) (id : String) : String :=
+  s!"{ctx.config.approvalOrigin}/.kleis/approve/{id}"
+
+/-- Where the bearer polls a held request: the proxy's own address, with its token. -/
+def approvalPoll (ctx : Context) (id : String) : String :=
+  s!"http://{ctx.config.listenHost}:{ctx.config.listenPort}/.kleis/v1/approvals/{id}"
+
+/-- An audit record about an approval, apart from any one request: an event on a held request
+after the one that held it. -/
+def approvalAudit (h : Approval.Held) (now : Nat) (event : String) (outcome : String)
+    (who : Option (String × String) := none) (status : Option Nat := none)
+    (credential : Option (String × String) := none) (requestId : String := h.requestId) :
+    AuditRecord :=
+  { time := now, requestId, method := h.request.method, url := h.request.url
+    clientIp := h.clientIp, service := h.service, manifestVersion := "", grant := h.grant
+    grantVersion := "", revocationIds := h.revocationIds
+    allowed := event == "approved" || event == "executed", outcome, facts := []
+    credential, status
+    approval := some (.obj ([("id", .str h.id), ("event", .str event),
+      ("digest", .str h.digest)] ++ match who with
+        | some (name, key) => [("by", .str name), ("key", .str key)]
+        | none => [])) }
+
+/-- Tell somebody a request is waiting: a log line always, and the configured `notify`
+command, if any, with a JSON description on standard input.  The command runs in its own task
+and its failure is logged, never the bearer's problem. -/
+def notifyHeld (ctx : Context) (h : Approval.Held) : IO Unit := do
+  let page := approvalPage ctx h.id
+  let stderr ← IO.getStderr
+  stderr.putStrLn s!"kleis: approval {h.id} pending until {h.expires}: {h.oneLine} — {page}"
+  stderr.flush
+  match ctx.config.approvals.notify with
+  | [] => pure ()
+  | cmd :: args =>
+    let description := Json.render (.obj [
+      ("id", .str h.id), ("url", .str page), ("method", .str h.request.method),
+      ("host", .str h.request.authority), ("path", .str h.request.path),
+      ("service", .str h.service), ("grant", .str h.grant), ("bearer", .str h.bearer),
+      ("expires", .num (toString h.expires)), ("summary", .str h.oneLine)])
+    let _ ← IO.asTask (prio := .dedicated) do
+      try
+        let child ← IO.Process.spawn { cmd, args := args.toArray, stdin := .piped
+                                       stdout := .null, stderr := .inherit }
+        let (stdin, child) ← child.takeStdin
+        stdin.putStr description
+        stdin.flush
+        let code ← child.wait
+        if code != 0 then
+          stderr.putStrLn s!"kleis: approval {h.id}: the notify command exited with {code}"
+      catch e =>
+        stderr.putStrLn s!"kleis: approval {h.id}: the notify command failed: {e}"
+      stderr.flush
+
+/-- What the bearer is told about a held request.  A refusal — `403` — because the request
+was not sent, and a client that does not know about approvals must not take it for the
+origin's answer; with the approval id and where to poll in the body and in headers. -/
+def respondHeld (ctx : Context) (client : Net.Stream) (requestId : String) (h : Approval.Held)
+    (again : Bool) : IO Unit := do
+  let poll := approvalPoll ctx h.id
+  let body := s!"kleis: this request is held for approval{if again then " (already, as " ++ h.id ++ ")" else ""}: \
+    it has not been sent, and will be sent once — and only once — a person approves it \
+    with a security key.\n\napproval {h.id}\nstatus   {h.status.name}\nexpires  {h.expires}\n\
+    digest   {h.digest}\npoll     GET {poll} (with this token)\n\n\
+    Do not send the request again; poll for its result instead.\n\nrequest {requestId}\n"
+  try
+    client.write (Http.simpleResponse 403 "text/plain; charset=utf-8" body
+      #[("x-kleis-request-id", requestId), ("x-kleis-approval", h.id),
+        ("x-kleis-approval-status", h.status.name), ("x-kleis-approval-poll", poll)])
+  catch _ => pure ()
+
+/-- Hold a request an `approve` policy matched: read the rest of its body, keep it whole with
+the token that made it, tell somebody, and tell the bearer.  Nothing is sent upstream.
+
+The same bearer sending the same bytes again while the first is pending gets the first
+approval back rather than a second one, so that a client retrying on the refusal does not
+turn one approval into several. -/
+def hold (ctx : Context) (job : Job) (requestId : String) (now : Nat) (request : Model.Request)
+    (body : BodyPrefix) (manifest : Service.Manifest) (choice : Policy.Choice)
+    (pending : Policy.PendingRequest) (auditRecord : AuditRecord) : IO Unit := do
+  let entity ← match ← readRest job.client job.wire.framing body ctx.config.approvals.maxBody with
+    | .ok e => pure e
+    | .error e => do
+      refuse job.client 413 requestId s!"held for approval, but cannot be kept: {e}"
+      if ctx.config.audit then
+        ctx.audit.append { auditRecord with allowed := false, outcome := s!"not held: {e}" }
+      return
+  -- What the token rides on is kept apart (`Held.token`), and what is the client's own
+  -- credential is not kept at all; neither is ever sent upstream.
+  let full := { request with
+    headers := Http.Headers.removeAll request.headers
+      ["proxy-authorization", "x-kleis-token", "authorization"]
+    bodyPrefix := entity, bodyComplete := true, bodySize := some entity.size }
+  let digest := Bytes.toHex (Approval.digest full)
+  let revocationIds := choice.outcome.revocationIds
+  let existing := (← Approval.list).find? fun h =>
+    h.status == .pending && !h.expiredAt now && h.ownedBy revocationIds && h.digest == digest
+  if let some h := existing then
+    respondHeld ctx job.client requestId h true
+    if ctx.config.audit then
+      ctx.audit.append { auditRecord with
+        allowed := false
+        outcome := s!"held again as approval {h.id}: " ++ choice.reason
+        approval := some (.obj [("id", .str h.id), ("event", .str "held-again"),
+                                ("digest", .str digest)]) }
+    return
+  let id ← Approval.freshId
+  let held : Approval.Held := {
+    id, requestId, created := now, expires := now + ctx.config.approvals.ttl
+    status := .pending, service := manifest.name, grant := choice.grant.name
+    policy := pending.policy, credential := pending.credential
+    token := Token.print job.token, revocationIds
+    bearer := (Token.bearerOf? job.token).getD "", clientIp := job.clientIp
+    request := full, digest }
+  Approval.create held
+  if ctx.config.audit then
+    ctx.audit.append { auditRecord with
+      allowed := false
+      outcome := s!"held for approval {id}: " ++ choice.reason
+      approval := some (.obj [("id", .str id), ("event", .str "held"), ("digest", .str digest)]) }
+  notifyHeld ctx held
+  respondHeld ctx job.client requestId held false
+
 /-- Forward one request.  Returns whether the connection may carry another. -/
 def forward (ctx : Context) (job : Job) : IO Bool := do
   let requestId ← ctx.nextRequestId
@@ -399,6 +561,10 @@ def forward (ctx : Context) (job : Job) : IO Bool := do
     allowed := outcome.allowed, outcome := choice.reason, facts := outcome.facts
     credential := none, status := none }
 
+  if let some pending := outcome.pending then
+    hold ctx job requestId now request body manifest choice pending auditRecord
+    return false
+
   match outcome.authorized with
   | none => do
     refuse job.client 403 requestId choice.reason
@@ -415,37 +581,9 @@ def forward (ctx : Context) (job : Job) : IO Bool := do
     -- Attach the credential.  This is the only place a secret is read, and it
     -- needs the value the authorizer produced.
     let outgoing ← try
-        match authorized.credential with
-        | some credentialName =>
-          if request.scheme != "https" && !manifest.credential.allowPlaintext then
-            throw (IO.userError s!"the credential `{credentialName}` is only sent over https")
-          if manifest.mayCredentialReach request.host then do
-            let declared ← ctx.declared.get
-            let some credentialRecord ← match declared.find? (·.name == credentialName) with
-                | some r => pure (some r)
-                | none => Credential.load? credentialName
-              | throw (IO.userError (Policy.Rejection.noCredential credentialName).toString)
-            -- A grant naming a credential of another service — a typo in a route — must
-            -- not send, say, a cloud key to GitHub.
-            if credentialRecord.service != manifest.name then
-              throw (IO.userError s!"the credential `{credentialName}` is for `{credentialRecord.service}`, not `{manifest.name}`")
-            let secret ← Credential.resolve ctx.credentials ctx.clientCtx credentialRecord
-              grant.narrow
-              authorized.owner
-            auditRecord := { auditRecord with
-              credential := some (credentialName, secret.fingerprint) }
-            match Credential.bind authorized secret with
-            | .ok r => pure r
-            | .error e => throw (IO.userError e.toString)
-          else
-            -- A host the manifest claims but the credential is not bound to is
-            -- proxied without it, rather than refused: the request is still the
-            -- client's to make, it just does not get to spend anything.
-            pure (Credential.stripOnly authorized)
-        -- A grant that chose no credential for this request — an anonymous
-        -- grant, or a route to none — forwards what the client sent, minus
-        -- anything that could carry a credential of its own.
-        | none => pure (Credential.stripOnly authorized)
+        let (r, spent) ← attachCredential ctx manifest grant request authorized
+        auditRecord := { auditRecord with credential := spent }
+        pure r
       catch e => do
         refuse job.client 502 requestId s!"the credential could not be obtained: {e}"
         if ctx.config.audit then

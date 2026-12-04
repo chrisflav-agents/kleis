@@ -58,11 +58,15 @@ structure AuditRecord where
   credential : Option (String × String)
   /-- The upstream status, once there is one. -/
   status : Option Nat
+  /-- For a request held for approval, and everything that happens to it after: the
+  approval id, the event (`held`, `approved`, `denied`, `withdrawn`, `expired`, `executed`,
+  `failed`, `enrolled`), and who — the approver's name and key — when a person decided. -/
+  approval : Option Json := none
   deriving Inhabited
 
 /-- Render a record, without the chain link. -/
 def AuditRecord.toJson (r : AuditRecord) : Json :=
-  .obj [
+  .obj <| [
     ("time", .num (toString r.time)),
     ("request_id", .str r.requestId),
     ("method", .str r.method),
@@ -79,7 +83,10 @@ def AuditRecord.toJson (r : AuditRecord) : Json :=
     ("credential", match r.credential with
       | some (name, fp) => .obj [("name", .str name), ("fingerprint", .str fp)]
       | none => .null),
-    ("status", match r.status with | some s => .num (toString s) | none => .null)]
+    ("status", match r.status with | some s => .num (toString s) | none => .null)] ++
+    -- Only when there is one, so that a record without it renders — and chains — exactly as
+    -- it did before approvals existed.
+    (match r.approval with | some a => [("approval", a)] | none => [])
 
 /-- The genesis link, for the first record in a log. -/
 def auditGenesis : String := String.ofList (List.replicate 64 '0')

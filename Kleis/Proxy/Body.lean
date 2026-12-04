@@ -177,6 +177,47 @@ def readBodyPrefix (s : Net.Stream) (framing : Http.Framing) (decoder : Wire.Dec
   return ({ raw := p.raw, entity, complete, framingDone := p.ended, excess := p.excess,
              chunked := chunkedState framing p }, none)
 
+/-- Read the rest of a body into memory, up to `max` bytes of entity, and return the whole
+entity: what a request held for approval needs, since the tap approves every byte of it.
+
+A chunked body whose prefix already let data go past the decoder's cap cannot be put back
+together and is refused, as is one larger than `max`. -/
+def readRest (s : Net.Stream) (framing : Http.Framing) (sent : BodyPrefix) (max : Nat) :
+    IO (Except String Bytes) := do
+  if sent.complete then
+    return if sent.entity.size > max then .error s!"the body is larger than {max} bytes"
+      else .ok sent.entity
+  match framing with
+  | .empty => return .ok ByteArray.empty
+  | .length n =>
+    if n > max then return .error s!"the body is larger than {max} bytes"
+    let rest ← s.readExactly (n - min n sent.raw.size)
+    let body := sent.raw ++ rest
+    if body.size < n then return .error "the client closed mid-body"
+    return .ok (Bytes.take body n)
+  | .chunked =>
+    let some start := sent.chunked | return .error "the chunked body was not read as chunked"
+    if start.overflow then
+      return .error "a chunked body longer than the decoder's prefix cannot be held; \
+        send it with a Content-Length"
+    let rec go (r : Http.Chunked.Reader) (fuel : Nat) : IO (Except String Bytes) := do
+      match fuel with
+      | 0 => return .error "the chunked body did not end"
+      | fuel + 1 =>
+        if r.finished then
+          return if r.overflow then .error s!"the body is larger than {max} bytes" else .ok r.entity
+        let chunk ← s.read 65536
+        if chunk.size == 0 then return .error "the client closed mid-body"
+        match r.feed chunk with
+        | .error e => return .error s!"malformed chunked body: {e}"
+        | .ok (r, some _) =>
+          return if r.overflow then .error s!"the body is larger than {max} bytes" else .ok r.entity
+        | .ok (r, none) =>
+          if r.overflow then return .error s!"the body is larger than {max} bytes"
+          go r fuel
+    go { start with limit := max } 1000000
+  | .untilClose => return .error "a request body must say where it ends"
+
 /-- Relay the rest of a body from one side to the other, returning whatever was
 read past its end.
 

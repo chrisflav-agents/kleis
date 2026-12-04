@@ -88,6 +88,33 @@ def Issuer.maySpec (i : Issuer) (spec : String) : Bool := namePatternsMatch i.sp
 def Issuer.mayState (i : Issuer) (predicate : String) : Bool :=
   namePatternsMatch i.facts predicate
 
+/-- How requests held for approval are handled (`[approvals]`; `Kleis.Approval`). -/
+structure ApprovalConfig where
+  /-- The origin the approval page is served from, as the approver's browser sees it —
+  `https://kleis.example.org`, behind a reverse proxy that terminates TLS and forwards
+  `/.kleis/approve/` and `/.kleis/enrol` to kleisd.  WebAuthn runs only on an `https` origin
+  or on `http://localhost`, and an assertion names the origin it was made on, which must be
+  this one.  Empty means `http://localhost:<port>`, for an approver at the daemon's host. -/
+  origin : String := ""
+  /-- The WebAuthn relying party id, a domain the origin is in.  Empty means the origin's
+  host.  A key registered under one id does not work under another. -/
+  rpId : String := ""
+  /-- How long a request waits for a decision before it expires, in seconds. -/
+  ttl : Nat := 86400
+  /-- The largest body a held request may have.  A held request is kept whole, since the tap
+  approves every byte of it. -/
+  maxBody : Nat := 10 * 1024 * 1024
+  /-- How much of the origin's answer to an approved request is kept for the bearer. -/
+  maxResult : Nat := 1024 * 1024
+  /-- Whether a tap must also verify the approver (a PIN or a fingerprint), not only see them
+  touch the key. -/
+  requireUserVerification : Bool := false
+  /-- A command run for every request held, with a JSON description of it on standard input —
+  the link to the approval page among it — for something that tells the approver: a Zulip
+  message, a push notification.  Empty for none; the daemon logs a line either way. -/
+  notify : List String := []
+  deriving Repr, Inhabited
+
 /-- Everything the daemon reads at startup. -/
 structure Config where
   /-- The address to listen on.  The loopback by default: a credential proxy
@@ -142,7 +169,27 @@ structure Config where
   `[extension.zulip] hosts = [...]`. A request there is refused with a reason rather than
   passing through, even before any account is bound to it. -/
   extensionHosts : List (String × List String) := []
+  /-- Requests held for approval. -/
+  approvals : ApprovalConfig := {}
   deriving Repr, Inhabited
+
+/-- The origin the approval page is served from. -/
+def Config.approvalOrigin (c : Config) : String :=
+  if c.approvals.origin.isEmpty then s!"http://localhost:{c.listenPort}"
+  else if c.approvals.origin.endsWith "/" then (c.approvals.origin.dropEnd 1).toString
+  else c.approvals.origin
+
+/-- The WebAuthn relying party id. -/
+def Config.approvalRpId (c : Config) : String :=
+  if !c.approvals.rpId.isEmpty then c.approvals.rpId
+  else
+    let rest := match Str.splitOnce? c.approvalOrigin "://" with
+      | some (_, r) => r
+      | none => c.approvalOrigin
+    let authority := (rest.splitOn "/").headD rest
+    match Str.splitOnce? authority ":" with
+    | some (h, _) => h
+    | none => authority
 
 /-- May a host no manifest claims be reached through the proxy? -/
 def Config.passes (c : Config) (host : String) : Bool :=
@@ -190,7 +237,24 @@ def Config.ofToml (source : String) : Except String Config := do
     | other => throw s!"unknown mode `{other}`"
   let limits := (j.field? "limits").getD (.obj [])
   let issuers ← (j.arr? "issuer").mapM issuerOf
+  let a := (j.field? "approvals").getD (.obj [])
+  let duration (k : String) (default : Nat) : Except String Nat :=
+    match a.str? k with
+    | none => pure default
+    | some d => match Policy.parseDuration? d with
+      | some n => pure n
+      | none => throw s!"`approvals.{k}`: `{d}` is not a duration"
+  let approvals : ApprovalConfig := {
+    origin := (a.str? "origin").getD ""
+    rpId := (a.str? "rp_id").getD ""
+    ttl := ← duration "ttl" 86400
+    maxBody := ((a.int? "max_body").getD (10 * 1024 * 1024)).toNat
+    maxResult := ((a.int? "max_result").getD (1024 * 1024)).toNat
+    requireUserVerification := (a.bool? "require_user_verification").getD false
+    notify := (a.arr? "notify").filterMap Json.asString? }
+  if approvals.ttl == 0 then throw "`approvals.ttl` must be positive"
   pure {
+    approvals
     listenHost := host, listenPort := UInt16.ofNat port, mode
     upstreamCaFile := (j.str? "upstream_ca_file").getD ""
     maxHeadSize := ((limits.int? "max_head_size").getD 65536).toNat
