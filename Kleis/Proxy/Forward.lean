@@ -5,6 +5,7 @@ import Kleis.Http.Writer
 import Kleis.Net.Client
 import Kleis.Policy.Select
 import Kleis.Approval.Store
+import LeanBiscuit.Util.Time
 
 /-!
 # One request, end to end
@@ -389,7 +390,8 @@ and its failure is logged, never the bearer's problem. -/
 def notifyHeld (ctx : Context) (h : Approval.Held) : IO Unit := do
   let page := approvalPage ctx h.id
   let stderr ← IO.getStderr
-  stderr.putStrLn s!"kleis: approval {h.id} pending until {h.expires}: {h.oneLine} — {page}"
+  let until := (LeanBiscuit.Time.formatRfc3339 h.expires).getD (toString h.expires)
+  stderr.putStrLn s!"kleis: approval {h.id} pending until {until}: {h.oneLine} — {page}"
   stderr.flush
   match ctx.config.approvals.notify with
   | [] => pure ()

@@ -1,0 +1,284 @@
+# Approvals: requests that wait for a person's yes
+
+*Tracked as taxis #613.*
+
+Some requests are fine in principle but should go out only after the owner has said yes to
+*this one*: mail to people outside the household, anything sent in the owner's name, calendar
+changes other than new events, payments, bookings, accepting invitations, a post on somebody
+else's Zulip.  Until now a grant could only allow such a request or refuse it, and an agent
+"asking first" was a promise in a prompt.  An **approval rule** makes it a property of the
+proxy: the request is held, nothing is sent, and it is sent — once, exactly as it was held —
+when the owner taps a hardware security key on a page that shows what it is.
+
+## 1. The rule effect
+
+A grant's datalog may end a policy with `approve` where it would say `allow`:
+
+```
+approve if operation("send");
+allow if operation("read");
+```
+
+Policies are tried in order, as ever, and the first that matches decides.  `approve if` that
+matches, with every check passing, decides **approve**: the request is neither forwarded nor
+refused, but held.  Everything a check refuses is refused before any policy is reached, so an
+approval never lets through what an `allow` in the same place would not have.
+
+Biscuit has two policy kinds, and its parser knows only those.  `Policy.markApprovals` reads the
+grant's datalog once, statement by statement, skipping strings and comments, and rewrites every
+statement that begins `approve if` to `allow if` (padded to the same length, so errors keep
+their offsets), recording which policy indices those were.  To biscuit an approval is an
+`allow`; `Policy.run` turns an `allow` at a recorded index into `Decision.approve`.  The decision
+is therefore exactly as pure, replayable and order-sensitive as any other.
+
+When a token names several grants, the first that **decides** — allows or approves — speaks for
+the request (`Policy.choose`).  A later grant that would have allowed it outright is not asked:
+the grant the token puts first wanted a person's yes.
+
+### In a spec
+
+```
+account mail/christian
+  allow read, flag, move, attach
+  allow send where recipient all ends_with "@merten.dev"
+  approve send
+```
+
+An `approve` line admits like an `allow` line, and what it admits is held.  An `allow` line wins
+where both admit, so the account above sends mail within the domain at once and holds the rest.
+The `all` condition is the subtle part: on its own it compiles to a `reject` (datalog cannot say
+"every"), which would refuse the mixed send outright before the `approve` line could hold it.
+Where an `approve` line shares the operations, the condition compiles instead to a pair of
+policies ahead of the `allow`: `approve if held(…), <a value fails>` and `deny if <a value
+fails>` — a failing value is held if an `approve` line admits the request, refused if none
+does, and never sent by the `allow` line.  A spec with no `approve` line compiles exactly as
+before.
+
+A token's card says, for an `approve` line, that each request is held until a person approves
+it, and where to poll.
+
+## 2. Holding a request
+
+On an `approve` decision, `Proxy.hold`:
+
+1. reads the **whole** body (`Proxy.readRest`), up to `approvals.max_body` (10 MiB) — the tap
+   approves every byte, so every byte must be kept.  A chunked body longer than the decoder's
+   prefix cannot be put back together and is refused (413); send it with a `Content-Length`;
+2. stores the request — method, scheme, host, port, path and query, every header kleis would
+   forward, the body — with the token, the deciding grant and policy, and the request's
+   **digest** (§4), as `$data/approvals/<id>.json`, owner-only.  `Proxy-Authorization`,
+   `X-Kleis-Token` and the client's own `Authorization` are not kept;
+3. tells somebody (§6), and audits it;
+4. answers the bearer **`403`**, with `X-Kleis-Approval: <id>`, `X-Kleis-Approval-Status`,
+   `X-Kleis-Approval-Poll` and a body saying the request was not sent, its id, digest and expiry,
+   and where to poll.
+
+Why 403 and not 202: kleis is transparent, and a client that does not know about approvals —
+`gh`, `git`, a script — would read a 2xx as the origin's answer and report success for a mail
+that was never sent.  403 is kleis's convention for "not forwarded", fails closed for every
+client, and carries the id for the clients that do know.
+
+The same bearer sending the same bytes again while the first is pending gets the first approval
+back, so a client that retries on the 403 does not multiply approvals.
+
+The id is 16 random bytes.  It is the only handle on the approval page (§3), so it is told only
+to the bearer that made the request and to whatever the notification goes to.
+
+## 3. The approval page
+
+`GET /.kleis/approve/<id>` is served by kleisd itself and needs no token: a browser cannot
+present one, and the tap is what authenticates.  It shows a summary rendered from the stored
+request and nothing else — method, host, path, query, the headers worth reading, and the body:
+a JSON object field by field (for mail: `to`, `cc`, `bcc`, `subject`, `text`, `attachments`),
+text as text, anything else by size and SHA-256 — every value HTML-escaped.  Then the grant, the
+bearer, the credential it would spend, the expiry, the digest, and two buttons: *Approve with
+security key*, *Deny with security key*.
+
+The page carries `Content-Security-Policy: default-src 'none'; script-src 'nonce-…'; …;
+frame-ancestors 'none'`, `X-Frame-Options: DENY`, `Cache-Control: no-store`, `no-referrer`.
+Framing matters here more than usual: a page whose buttons can be overlaid is a page whose tap
+can be stolen.  The data the script needs is hex or base64url, in a JSON block, never in the
+script.
+
+A button runs `navigator.credentials.get` with the challenge of §4 for that action, the
+enrolled keys as `allowCredentials`, and posts the assertion to `POST /.kleis/approve/<id>`.
+
+WebAuthn runs only in a secure context and binds every assertion to the page's origin, so the
+page must be reached at the origin kleis is configured with — `approvals.origin`, e.g.
+`https://kleis.example.org` behind a reverse proxy that terminates TLS and forwards
+`/.kleis/approve/` and `/.kleis/enrol` to kleisd; by default `http://localhost:<port>`, for an
+approver at the daemon's host or through an SSH tunnel.
+
+## 4. What a tap is bound to
+
+```
+digest    = SHA-256( "kleis held request v1" ‖ method ‖ scheme ‖ host ‖ port ‖ target
+                     ‖ #headers ‖ (name ‖ value)* ‖ body ‖ complete )
+challenge = SHA-256( "kleis approval v1" ‖ action ‖ id ‖ digest )
+```
+
+every field length-prefixed (eight bytes, big-endian), so no two requests write the same bytes
+(`Approval.canonical`).  The challenge binds three things:
+
+- **the digest**: the tap approves these bytes and no others.  An assertion over request A has
+  A's challenge; request B's challenge differs, and the signature does not verify for it;
+- **the id**: two identical mails held twice are two approvals, and a tap for one is not a tap
+  for the other;
+- **the action**: a denial is not replayable as an approval.
+
+`Approval.confirm` checks an assertion against the enrolled keys with the full relying-party
+verification of `WebAuthn.verifyAssertion` (ported from pyle, with its soundness theorem): the
+credential is enrolled, the client data is a `webauthn.get` with this challenge from the
+configured origin and not from a cross-origin frame, the authenticator data is scoped to the
+configured relying-party id, **user presence** is set (and user verification, if
+`approvals.require_user_verification`), backup eligibility is unchanged, the ES256 or EdDSA
+signature verifies (`lean-biscuit`'s P-256 and Ed25519), and the signature counter moved
+forward.  What it returns is an `Approval.Confirmed`, whose constructor is private: nothing else
+can make one.
+
+And the authorizer will not hand over a held request without one.  An `approve` decision carries
+a `Policy.PendingRequest` — private constructor, private field — and the only way from it to the
+`AuthorizedRequest` that `Credential.bind` needs is `PendingRequest.release`, which takes a
+`Confirmed`, requires it to say `approve`, and requires its digest to equal the digest of the
+request the decision is about.  Forwarding a held request without a verified tap over its bytes
+is, like forwarding a request without a decision, a program that does not compile.
+
+## 5. After the tap
+
+```
+pending ──tap: approve──▶ approved ──sent──▶ executed   (the origin's answer kept)
+   │                         └──────────────▶ failed     (refused when decided again, or
+   │                                                       the origin could not be reached)
+   ├──tap: deny────────────▶ denied
+   ├──the bearer withdraws─▶ withdrawn
+   └──ttl passes───────────▶ expired
+```
+
+1. The assertion is verified (§4) against the digest computed again from the stored request —
+   not the one written beside it.
+2. The record moves from `pending` to `approved` under one process-wide lock
+   (`Approval.transition`), and only from `pending`: a second tap, a racing tap, a tap after a
+   denial, a withdrawal or the expiry, all read something other than `pending` and are refused
+   (409).  `approved` is written before anything is sent.
+3. The stored request is **decided again**, from scratch, as `forward` would decide it now: the
+   token as it is (revoked or expired since: not sent), the grant as it is (changed to refuse it:
+   not sent), the time now.  The decision must be `approve` — then `release` (§4) — or `allow`.
+4. The credential is attached by the same `attachCredential` as `forward`'s, the request is sent
+   once on a fresh connection with its whole body and a `Content-Length`, and the answer is kept,
+   up to `approvals.max_result` (1 MiB).  A 2xx remembers what the route asks to remember
+   (`on_success`), as `forward` does.
+5. The record becomes `executed` with the status, headers and body, or `failed` with why.
+
+**Exactly once.**  Nothing moves a record out of `pending` twice, and the move is written before
+the send.  A daemon that stops between `approved` and the answer leaves the record `approved`;
+on its next start (`Approval.recoverInterrupted`) it is marked `failed` with the reason —
+whether the origin acted on it is unknown, and saying so is better than sending it twice.
+
+**Expiry** is lazy: a pending record past `approvals.ttl` (24 h) is marked `expired`, and
+audited, the first time anything looks at it.
+
+The bearer polls `GET /.kleis/v1/approvals/<id>` with its token (or lists `GET
+/.kleis/v1/approvals`), and may withdraw a pending one with `DELETE`.  Only the token that made
+the request — or an attenuation of it, which shares its authority block — sees it; to any other
+it does not exist (404).  The answer:
+
+```json
+{"id": "…", "status": "executed", "method": "POST", "url": "http://kleis-mail:8025/send",
+ "digest": "…", "decided_by": "christian-yubikey", "decided_at": 1764870000,
+ "result": {"status": 200, "headers": [["content-type", "application/json"]],
+            "body": "<base64>", "body_text": "{\"sent\": true}", "truncated": false}}
+```
+
+## 6. Telling the approver
+
+Every held request is logged by kleisd:
+
+```
+kleis: approval 3f…a1 pending until 1764956400: POST kleis-mail/send (mail, grant secretary/mail/christian, bearer agent-7) — https://kleis.example.org/.kleis/approve/3f…a1
+```
+
+and, if `approvals.notify` names a command, that command is run with a JSON description on
+standard input — `id`, `url` (the page), `method`, `host`, `path`, `service`, `grant`, `bearer`,
+`expires`, `summary` — for something that sends the link on: a Zulip bot, angelia.  The link is
+all it sends.  There is no approving by chat message: a message proves nothing about who sent
+it, and a tap does.
+
+## 7. Keys
+
+Keys are enrolled with a one-time link that only the operator can make, on the daemon's host:
+
+```sh
+kleis approver enrol --name christian-yubikey        # valid 15 minutes, once
+# Open this link in a browser with the security key at hand …:
+#   https://kleis.example.org/.kleis/enrol#4b1f…
+```
+
+The code is in the URL's fragment, so it reaches no server log.  The page computes the
+registration challenge from it (`SHA-256("kleis enrol v1" ‖ code)`, as `Approval.enrolChallenge`
+does), runs `navigator.credentials.create` (`attestation: "none"`, ES256 or EdDSA, cross-platform,
+no resident key) and posts the result with the code.  kleisd verifies the registration
+(`WebAuthn.verifyRegistration`: type, challenge, origin, relying party, user presence, an
+attested credential with an offered algorithm), consumes the code, and stores the key in
+`$data/approvers.json` under the name.  The attestation statement is not verified: kleis asks for
+none, and a key is trusted because the code was the operator's, not because the authenticator
+vouched for its make.
+
+A credential that is **backup-eligible** — a passkey synced through a cloud account — is refused
+unless `approvals.allow_synced_keys`: an approval is a tap on a hardware key in the approver's
+pocket.
+
+```sh
+kleis approver list
+kleis approver remove christian-yubikey
+kleis approval list [--all]          # what is held
+kleis approval show <id>             # the summary, as the page shows it
+```
+
+The CLI reads; it never decides.  Approving and denying are done on the page, with a key.
+
+## 8. Audit
+
+Every event is a record in the hash-chained log, with an `approval` object beside the usual
+fields — `id`, `event`, `digest`, and for a person's decision `by` (the key's enrolled name) and
+`key` (its credential id):
+
+| event | when |
+| --- | --- |
+| `held` | the request was held; the record has its facts and decision as any other |
+| `held-again` | the same bearer sent the same bytes again while pending |
+| `approved`, `denied` | a tap; who, with which key |
+| `refused-tap` | a tap that did not verify, and why |
+| `executed` | sent; the origin's status, the credential and its fingerprint |
+| `failed` | approved and not sent (decided again and refused, the token revoked, the origin unreachable, the daemon stopped mid-send) |
+| `withdrawn`, `expired` | the bearer withdrew it; nobody decided in time |
+| `enrolled` | a key was enrolled, by name |
+
+A record without an approval renders exactly as before, so old logs still verify.
+
+## 9. Configuration
+
+```toml
+[approvals]
+origin   = "https://kleis.example.org"    # where the page is, as the browser sees it
+rp_id    = "kleis.example.org"            # default: the origin's host
+ttl      = "24h"
+max_body   = 10485760
+max_result = 1048576
+require_user_verification = false         # true: a PIN or fingerprint as well as a touch
+allow_synced_keys = false
+notify   = ["/usr/local/bin/kleis-notify-zulip"]
+```
+
+## 10. What is not done
+
+- **Approving a class of requests for a time span** ("all mail to x@y for the next hour"). It
+  would be a second kind of record, a fact the authorizer asserts while it holds, and a page
+  that shows the class rather than the bytes; it did not fall out of this design, so it is left.
+- **Attachments' contents.** A mail's `attachments` are ids of files staged earlier through
+  `POST /attachments`; the page shows the ids, and the bytes are bound only through them (an
+  id is the gateway's, random, and names one upload).  Showing the file names and sizes needs
+  kleis to remember the staging responses, which it does not read.  And the gateway keeps a
+  staged file for an hour: a mail with attachments approved later than that fails at the
+  gateway (`failed`, with its answer), and must be staged and sent again.
+- **Response transforms** are still not implemented (DESIGN §14), so the kept answer is the
+  origin's, unfiltered, capped in size.

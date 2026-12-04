@@ -90,7 +90,8 @@ One pass, one seam per stage. Every stage is a pure function except the two ends
 4. **Decoder** turns the body's leading bytes into a datalog value (§3.3).
 5. **Facts** normalises request and body into a fact set (§3).
 6. **Authorizer** assembles manifest ∪ grant ∪ token ∪ ambient facts and runs
-   biscuit authorization (§4).
+   biscuit authorization (§4).  An `approve` decision stops here: the request is
+   held until a person approves it, and resumes at step 7 then (§4.9).
 7. **Credential binding** is the *only* place a secret is read, and it consumes
    a value that only step 6 can produce (§5.3).
 8. **Upstream** re-establishes real, fully verified TLS to the origin.
@@ -509,6 +510,30 @@ An account of a service whose servers vary (Zulip, CalDAV) names its hosts
 after a redirect as before it. [docs/design/specs.md](docs/design/specs.md) is the whole design,
 and what a review of it changed.
 
+### 4.9 Approvals: `approve if`
+
+A third policy effect beside `allow` and `deny`.  `approve if …` that matches, with every check
+passing, neither forwards nor refuses: the request is **held** — kept whole, with the token that
+made it — and the bearer is answered `403` with an approval id.  It is sent, once and exactly as
+held, when a person taps an enrolled hardware security key on the approval page kleisd serves;
+the WebAuthn challenge is the hash of the stored request, so the tap approves those bytes and no
+others.  A spec says it with an `approve` line.
+
+To biscuit an approval is an `allow` (`Policy.markApprovals` rewrites `approve if`, and records
+which policy indices it rewrote), so the decision stays pure and replayable; `Policy.run` turns
+an `allow` at such an index into `Decision.approve`, which carries a `PendingRequest` instead of
+an `AuthorizedRequest`.  The one way from the first to the second is `PendingRequest.release`,
+which wants an `Approval.Confirmed` — made only by `Approval.confirm`, from an assertion that
+verified, over this request's digest.  So §10.1 extends to held requests: sending one without a
+verified tap over its bytes does not compile.
+
+On approval the request is decided again from scratch, as the token and the grant stand then,
+and sent only if that decision is still `approve` (or `allow`).  A record moves out of `pending`
+once, under a lock, and is marked `approved` before anything is sent, so a request is sent at
+most once; one interrupted mid-send is marked `failed` at the next start, never resent.
+[docs/design/approvals.md](docs/design/approvals.md) is the whole design: the page, the
+binding, the lifecycle, enrolment, notification, audit.
+
 ## 5. Credentials
 
 ### 5.1 The secret type
@@ -780,13 +805,16 @@ Kleis/Model/Request                       the normalized request
 Kleis/Wire/{Decoder,Json,Form,Git,Registry,Exec}
 Kleis/Facts/{Primitive,Flatten,Route}
 Kleis/Service/{Manifest,Registry}
-Kleis/Policy/{Externs,Grant,Authorize}
+Kleis/Policy/{Externs,Grant,Authorize,Select}
+Kleis/WebAuthn/{Cbor,StrictJson,Base64Url,Cose,AuthenticatorData,ClientData,Assertion,Registration}
+                                          relying-party checks, adapted from pyle
+Kleis/Approval/{Binding,Held,Store}       what a tap approves, held requests, keys
 Kleis/Credential/{Secret,Store,Provider}
 Kleis/Token/{Issue,Revocation}
 Kleis/Net/{Stream,Resolve,Socket,Tls,TlsStream,ClientHello,Client}
 Kleis/Ca/{Der,X509,Mint}                  the local certificate authority
 Kleis/{Dirs,Store,Config,Audit}
-Kleis/Proxy/{Context,Body,Forward,Session,Listener}
+Kleis/Proxy/{Context,Body,Forward,Admin,Approvals,ApprovalPage,Session,Listener}
 Kleis/Cli                                 `kleis`
 ffi/{Tls,Net}.c                          OpenSSL, and getaddrinfo
 ```
@@ -941,6 +969,7 @@ M1 through M4 of the original plan are implemented and exercised by
 | Reload on change | done: revocations, manifests, grants, credentials |
 | Token issue / attenuate / inspect / revoke (§9) | done |
 | Hash-chained audit log with `kleis audit verify` (§9.3) | done |
+| Approvals: `approve if`, held requests, WebAuthn approval page, exactly-once execution (§4.9) | done; approving a class of requests for a time span is not |
 | Streaming request and response relay (§8) | done |
 | Response facts and transforms (§8) | **not implemented**; `response_gated` is parsed and the seam is in place |
 | Connection reuse | done: client keep-alive, pooled origin connections retried once if dead |
@@ -955,7 +984,12 @@ read back by OpenSSL, which is what verifies the hand-written DER.
 1. **Fail-closed** and 2. **credential confinement** are *enforced by types*, as
    designed: `Policy.AuthorizedRequest` has a private constructor, and
    `Credential.bind` is the only elimination of `Secret` that reaches a
-   request. Neither is a proof; both are compile errors.
+   request. Neither is a proof; both are compile errors.  A held request is
+   the same: `PendingRequest.release` is the only way to an `AuthorizedRequest`
+   from one, and it wants an `Approval.Confirmed`, whose constructor is private
+   to the module that verifies assertions.  The assertion checks themselves
+   carry pyle's soundness theorems (`verifyAssertion_sound`,
+   `verifyRegistration_sound`).
 3. **Attenuation is monotone** and 4. **manifests cannot escalate** are
    **tested, not proved**. A manifest containing a `check` or a `policy` is a
    load error, and the tests exercise a parent token, an attenuation of it, and

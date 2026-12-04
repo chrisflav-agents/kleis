@@ -358,8 +358,8 @@ def decide (ctx : Context) (id : String) (body : Json) (clientIp : String) :
     | some (.error e) => return (409, .obj [("error", .str e)])
     | some (.ok h) =>
       if ctx.config.audit then
-        ctx.audit.append (approvalAudit h now action.name
-          s!"{action.name}d by {who.1}" (who := some who))
+        let event := if action == .approve then "approved" else "denied"
+        ctx.audit.append (approvalAudit h now event s!"{event} by {who.1}" (who := some who))
       if action == .deny then
         return (200, .obj [("status", .str h.status.name)])
       let h ← execute ctx h confirmed

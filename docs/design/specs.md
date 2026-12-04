@@ -110,6 +110,7 @@ field     ::= "description" STRING NL
 block     ::= "account" CREDENTIAL NL rule*
             | "grant" GRANT NL                     -- include an existing grant as is
 rule      ::= "allow" ops ("where" cond)? NL
+            | "approve" ops ("where" cond)? NL     -- admitted, and held for a person's yes
             | "datalog" BLOCK_STRING NL            -- escape hatch
 ops       ::= OP ("," OP)*
 cond      ::= atom ("and" atom)*
@@ -139,6 +140,10 @@ Indentation delimits blocks. `#` starts a comment. Names, strings and lists are 
     is a load error.
 * Several `allow` lines in one block are alternatives: a request is admitted if any line admits it.
 * Anything no line admits is refused. There is no `deny`: a spec lists what is allowed.
+* **`approve OPS`** admits like `allow`, but what it admits is held until a person approves that
+  one request with a security key, and is sent only then ([approvals.md](approvals.md)). Where an
+  `allow` line also admits a request, it goes through at once: `allow send where recipient all
+  ends_with "@merten.dev"` with `approve send` sends within the domain and holds the rest.
 * **`grant NAME`** includes an existing grant file unchanged, for policy the language cannot say
   yet (the GitHub orchestra grant, at first).
 * **`datalog '''…'''`** inside an account block adds raw rules and checks to that block's grant.

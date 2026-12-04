@@ -76,7 +76,7 @@ whose decoder is four lines of Python.
 
 ```sh
 lake build          # the library, `kleis` and `kleisd`
-lake test           # 291 checks: crypto vectors, decoders, policy, TLS
+lake test           # 951 checks: crypto vectors, decoders, policy, approvals, TLS
 ./scripts/integration.sh   # 50 checks: real git and curl through a daemon
 ```
 
@@ -173,6 +173,34 @@ An issuer allowed a spec (`specs = ["secretary"]`) makes a token per task with
 (`"mail: only read"`), or from a token handed in, narrowed further. Each has one revocation id
 of its own. [docs/design/specs.md](docs/design/specs.md) is the design.
 
+## Requests that wait for a yes
+
+Some requests are fine in principle and should still go out only after the owner has said yes
+to *this one* — mail to a third party, a payment, a calendar change. A grant says so with
+`approve` where it would say `allow`:
+
+```
+approve if operation("send");
+allow if operation("read");
+```
+
+and a spec with an `approve` line (`approve send`, beside `allow send where recipient all
+ends_with "@merten.dev"`). A request it matches is **held**: not sent, kept whole, and answered
+`403` with an approval id. The owner opens the approval page kleisd serves, reads what the
+request is — for mail its recipients, subject, text and attachments — and taps a hardware
+security key. The WebAuthn challenge is the hash of the exact stored request, so the tap
+approves those bytes and nothing else; kleisd verifies it against the enrolled keys, decides the
+request again as the token stands now, sends it once, and keeps the answer for the bearer to
+poll at `GET /.kleis/v1/approvals/<id>`.
+
+```sh
+kleis approver enrol --name christian-yubikey   # prints a one-time enrolment link
+kleis approval list                             # what is waiting
+```
+
+Denials, withdrawals, expiry and every tap are in the audit log.
+[docs/design/approvals.md](docs/design/approvals.md) is the design.
+
 ## Tokens for jobs
 
 A grant may spend several credentials and chooses one per request: by resource
@@ -240,6 +268,7 @@ Apache 2.0. See [LICENSE](LICENSE).
 
 One: [lean-biscuit](https://github.com/chrisflav/lean-biscuit), which brings
 the token format, the datalog engine, and the curve arithmetic the local CA
-signs with. The credential encryption (ChaCha20-Poly1305, PBKDF2), the JSON and
+signs with and approvals are verified with.  The WebAuthn relying-party checks
+(`Kleis/WebAuthn`) are adapted from [pyle](https://github.com/chrisflav/pyle). The credential encryption (ChaCha20-Poly1305, PBKDF2), the JSON and
 TOML readers, the HTTP stack and the X.509 encoder are written here, and
 checked against published test vectors.
