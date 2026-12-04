@@ -361,6 +361,11 @@ spec plain
   let (port, seen, originTask) ← startOrigin
   try
     let ctx ← testContext 8080
+    -- From a clean slate: the test home outlives a run (and CI caches it), and what a run
+    -- leaves — held requests, and signature counters, which never move back, not even when a
+    -- key is removed and added again — would otherwise refuse the next run's taps.
+    let approvalsDir ← Approval.dir
+    if ← approvalsDir.pathExists then IO.FS.removeDirAll approvalsDir
     let _ ← Approval.removeApprovers "christian"
     let _ ← Approval.addApprover (key.approver "christian")
     let originUrl := ctx.config.approvalOrigin
