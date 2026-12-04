@@ -391,6 +391,56 @@ def cmdAudit (args : Args) : IO Unit := do
           let allowed := if (r.bool? "allowed").getD false then "allow" else "DENY "
           say s!"{(r.str? "time").getD (toString ((r.int? "time").getD 0))} {allowed} {(r.str? "method").getD ""} {(r.str? "url").getD ""} — {(r.str? "outcome").getD ""}"
 
+/-- `kleis approval list|show <id>` — the requests held for approval, read from the data
+directory.  Deciding is done on the approval page with a security key, never here. -/
+def cmdApproval (args : Args) : IO Unit := do
+  let config ← loadConfig
+  let now ← Store.now
+  let shown (h : Approval.Held) : String :=
+    if h.status == .pending && h.expiredAt now then "expired" else h.status.name
+  match args.at? 1 with
+  | some "show" =>
+    let some id := args.at? 2 | die "usage: kleis approval show <id>"
+    let some h ← Approval.load? id | die s!"no approval `{id}`"
+    say s!"approval {h.id}: {shown h}"
+    say s!"  page     {config.approvalOrigin}/.kleis/approve/{h.id}"
+    say s!"  held     {h.created}, expires {h.expires}"
+    say s!"  grant    {h.grant} (policy {h.policy}), service {h.service}, bearer {h.bearer}"
+    say s!"  digest   {h.digest}"
+    if let some who := h.decidedBy then say s!"  decided  by {who} at {h.decidedAt.getD 0}"
+    for (label, value) in h.summary do
+      say s!"  {label}:"
+      for line in value.splitOn "\n" do say s!"      {line}"
+    if let some r := h.result then
+      say s!"  result   {(r.status.map toString).getD "not sent"}{(r.error.map (": " ++ ·)).getD ""}"
+  | _ =>
+    let all ← Approval.list
+    let pendingOnly := !args.flag "all"
+    for h in all do
+      if !pendingOnly || shown h == "pending" then
+        say s!"{h.id}\t{shown h}\t{h.oneLine}"
+
+/-- `kleis approver enrol|list|remove` — the security keys that may approve. -/
+def cmdApprover (args : Args) : IO Unit := do
+  let config ← loadConfig
+  match args.at? 1 with
+  | some "enrol" | some "enroll" =>
+    let some name := args.opt? "name" | die "usage: kleis approver enrol --name <who> [--ttl 15m]"
+    let ttl ← match Policy.parseDuration? (args.optD "ttl" "15m") with
+      | some t => pure t
+      | none => die "--ttl is a duration such as `15m`"
+    let code ← Approval.createEnrolment name ttl
+    say s!"Open this link in a browser with the security key at hand, within {ttl}s; it works once:"
+    say s!"  {config.approvalOrigin}/.kleis/enrol#{code}"
+  | some "remove" =>
+    let some which := args.at? 2 | die "usage: kleis approver remove <name|credential-id>"
+    let removed ← Approval.removeApprovers which
+    if removed.isEmpty then die s!"no approver `{which}`"
+    for a in removed do say s!"removed {a.name} ({a.idHex})"
+  | _ =>
+    for a in ← Approval.loadApprovers do
+      say s!"{a.name}\t{a.idHex}\t{match a.publicKey.algorithm with | .es256 => "es256" | .edDsa => "eddsa"}\tenrolled {a.created}"
+
 /-- `kleis check` — run a request against the policy without a proxy.
 
 The most useful thing in this program.  A grant is datalog, and datalog is easy
@@ -481,6 +531,11 @@ usage:
 
   kleis audit tail [--n 20] | verify
 
+  kleis approval list [--all] | show <id>   requests held for approval
+  kleis approver enrol --name <who> [--ttl 15m]
+                                     a one-time link to enrol a security key
+  kleis approver list | remove <name|credential-id>
+
   kleis check --url <url> [--method M] [--body <text|@file>]
              [--content-type <t>] [--token <t|@file|->] [--facts]
 
@@ -505,6 +560,8 @@ def main (argv : List String) : IO UInt32 := do
       | "token" => cmdToken args
       | "issuer" => cmdIssuer args
       | "audit" => cmdAudit args
+      | "approval" | "approvals" => cmdApproval args
+      | "approver" | "approvers" => cmdApprover args
       | "check" => cmdCheck args
       | "help" | "--help" => say usage
       | other => do

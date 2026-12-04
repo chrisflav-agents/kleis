@@ -131,7 +131,8 @@ def render (registry : Service.Registry) (token : Biscuit) (records : List Token
           let what := ", ".intercalate (al.ops.map e.phraseOf)
           let conds := al.conds.map (atomPhrase e)
           let when := if conds.isEmpty then "" else s!", only if {" and ".intercalate conds}"
-          out := out.push s!"  • {what}{when}"
+          let held := if al.approve then " — each one held until a person approves it with a security key; poll GET /.kleis/v1/approvals/<id>" else ""
+          out := out.push s!"  • {what}{when}{held}"
         | .datalog src _ =>
           out := out.push "  • also, as written in datalog:"
           for l in (src.splitOn "\n").filter (fun l => !(Str.trim l).isEmpty) do

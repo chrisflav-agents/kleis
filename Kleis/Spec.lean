@@ -35,7 +35,7 @@ spec   ::= "spec" NAME NL field* block*
 field  ::= "description" STRING | "max_ttl" DURATION
 block  ::= "account" CREDENTIAL NL rule*        -- one grant, spending that credential
          | "grant" GRANT                        -- an existing grant, included as it is
-rule   ::= "allow" OP ("," OP)* ("where" atom ("and" atom)*)?
+rule   ::= ("allow" | "approve") OP ("," OP)* ("where" atom ("and" atom)*)?
          | "datalog" "'''" … "'''"              -- raw rules and checks, for what the rest cannot say
 atom   ::= FIELD test | FIELD ("all" | "any") test
 test   ::= "is" VALUE | "in" LIST | "starts_with" STRING | "ends_with" STRING
@@ -51,6 +51,19 @@ the extension defines. `where` narrows the line: every atom must hold. A single-
 test applies to its value, and a request without one fails it. A multi-valued field's test is
 quantified: `all` — at least one value, and every value passes; `any` — some value passes.
 Lines are alternatives; what no line admits is refused.
+
+`approve OPS` admits the same way, but a request it admits is **held** until a person approves
+it with a security key (`Kleis.Approval`), and is not sent before.  A request an `allow` line
+admits goes through whether or not an `approve` line would also admit it, so
+
+```
+allow send where recipient all ends_with "@merten.dev"
+approve send
+```
+
+sends mail within the domain at once and holds everything else for a yes.  (That pair needs the
+`all` condition's operations on another line, which an `approve` line is allowed to share: it
+compiles to an approval, never to a reject.)
 
 `all` is compiled as a `reject if` (biscuit has no negation in rule bodies, and a check over one
 fact per value cannot say "every"). A reject applies to the whole grant, not one line, so an
@@ -93,11 +106,13 @@ structure Atom where
   test : Test
   deriving Repr, Inhabited
 
-/-- One `allow` line. -/
+/-- One `allow` or `approve` line. -/
 structure Allow where
   ops : List String
   conds : List Atom
   line : Nat
+  /-- Whether it is an `approve` line: what it admits is held for a person's approval. -/
+  approve : Bool := false
   deriving Repr, Inhabited
 
 /-- A rule in an account block. -/
@@ -301,6 +316,13 @@ def parse (text : String) : Except String Source := do
         match parseAllow rest lineNo with
         | .ok al => current := some ({ a with rules := a.rules ++ [.allow al] }, ai)
         | .error e => throw (here e)
+      | .word "approve" :: rest =>
+        let some (a, ai) := current | throw (here "`approve` belongs to an `account`")
+        if !inAccount then throw (here "`approve` is indented under its `account`")
+        match parseAllow rest lineNo with
+        | .ok al =>
+          current := some ({ a with rules := a.rules ++ [.allow { al with approve := true }] }, ai)
+        | .error e => throw (here e)
       | .word "datalog" :: _ =>
         let some (a, ai) := current | throw (here "`datalog` belongs to an `account`")
         if !inAccount then throw (here "`datalog` is indented under its `account`")
@@ -321,7 +343,7 @@ def parse (text : String) : Except String Source := do
           | none => body := body ++ "\n" ++ l
         if !closed then throw (here "the `datalog` block is not closed with '''")
         current := some ({ a with rules := a.rules ++ [.datalog body lineNo] }, ai)
-      | _ => throw (here "expected description, max_ttl, account, grant, allow or datalog")
+      | _ => throw (here "expected description, max_ttl, account, grant, allow, approve or datalog")
   if let some (a, _) := current then accounts := accounts.push a
   let some n := name | throw "the file holds no spec"
   pure { name := n, description, maxTtl, accounts := accounts.toList, includes := includes.toList }
@@ -416,6 +438,10 @@ def compileAccount (spec : String) (a : Account) (record : Credential.Record)
           s!"`{o}` is neither an operation of `{ext.service}` nor a group it defines")
     expanded := expanded.push (al, ops.eraseDups)
   let mut rejects : Array String := #[]
+  -- The bodies of `all` conditions of `allow` lines that an `approve` line shares operations
+  -- with: what fails one is held rather than refused.
+  let mut failing : Array String := #[]
+  let anyApprove := expanded.any (·.1.approve)
   for h : n in [0:expanded.size] do
     let (al, ops) := expanded[n]
     let opsTest := s!"operation($op), {(Value.list (ops.map .str)).render}.contains($op)"
@@ -445,10 +471,28 @@ def compileAccount (spec : String) (a : Account) (record : Credential.Record)
         let others := (List.range expanded.size).filterMap fun m =>
           if m == n then none else expanded[m]?
         for ((other : Allow), (otherOps : List String)) in others do
-          if otherOps.any ops.contains then
+          -- An `approve` line beside an `allow` line's `all` holds what the `all` refuses
+          -- rather than letting the reject refuse it: the reject is then not emitted (below).
+          if otherOps.any ops.contains && !(other.approve && !al.approve) then
             throw (here al.line s!"an `all` condition's operations may not appear on another line (line {other.line}): a reject applies to the whole account")
-        rejects := rejects.push s!"reject if {opsTest}, {f.fact}($r), !({c.test.render "$r"});"
+        -- Where an `approve` line names the same operations, what fails the `all` is for it
+        -- to hold, not to refuse.
+        let approvedBeside := (List.range expanded.size).any fun m =>
+          m != n && match expanded[m]? with
+            | some (other, otherOps) => other.approve && otherOps.any ops.contains
+            | none => false
+        if al.approve || !approvedBeside then
+          rejects := rejects.push s!"reject if {opsTest}, {f.fact}($r), !({c.test.render "$r"});"
+        else
+          -- Not a reject but a pair of policies ahead of the line's `allow` (below): a
+          -- request with a failing value is held if an `approve` line admits it, and
+          -- refused if none does — never let through by this line.
+          failing := failing.push s!"{opsTest}, {f.fact}($r), !({c.test.render "$r"})"
     lines := lines.push s!"allowed({n}) <- {", ".intercalate body.toList};"
+    -- With `approve` lines, which line admitted a request decides what happens to it.
+    if anyApprove then
+      if al.approve then lines := lines.push s!"held({n}) <- {", ".intercalate body.toList};"
+      else lines := lines.push s!"admitted_directly({n}) <- {", ".intercalate body.toList};"
   if allows.isEmpty then
     -- An account with only raw datalog decides with that datalog.
     pure ()
@@ -457,7 +501,17 @@ def compileAccount (spec : String) (a : Account) (record : Credential.Record)
   lines := lines ++ rejects
   for r in a.rules do
     if let .datalog src _ := r then lines := lines.push src
-  lines := lines.push "allow if true;"
+  if anyApprove then
+    -- An `allow` line admits outright, unless one of its `all` conditions fails, in which
+    -- case an `approve` line may still hold the request; an `approve` line holds.  The
+    -- check above has already refused what no line admits.
+    for f in failing do
+      lines := lines.push s!"approve if held($h), {f};"
+      lines := lines.push s!"deny if {f};"
+    lines := lines.push "allow if admitted_directly($x);"
+    lines := lines.push "approve if true;"
+  else
+    lines := lines.push "allow if true;"
   pure ("\n".intercalate lines.toList)
 
 /-- A TOML basic string. -/

@@ -50,6 +50,9 @@ def main (argv : List String) : IO UInt32 := do
     for issuer in config.issuers do
       if let some path ← Token.ensureIssuerToken registry issuer then
         Proxy.log s!"kleisd: minted the credential of issuer `{issuer.name}` into {path}"
+    -- A request that was being sent when the daemon last stopped is not sent again.
+    for id in ← Approval.recoverInterrupted do
+      Proxy.log s!"kleisd: approval {id} was being sent when kleisd stopped; marked failed"
     Proxy.serve ctx
     return 0
   catch e => fail (toString e)
