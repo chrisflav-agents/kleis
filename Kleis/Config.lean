@@ -106,6 +106,14 @@ structure ApprovalConfig where
   maxBody : Nat := 10 * 1024 * 1024
   /-- How much of the origin's answer to an approved request is kept for the bearer. -/
   maxResult : Nat := 1024 * 1024
+  /-- The most requests that may wait for a decision at once for one token and everything
+derived or attenuated from it (those sharing its authority block).  A request past it is
+refused, not held: an agent cannot bury an approver, nor fill the disk, with held requests. -/
+  maxPending : Nat := 32
+  /-- How long a decided, withdrawn or expired request is kept, for the bearer to poll and for
+  `kleis approval show`, before it is deleted, in seconds.  Counted from when it was decided,
+  or from when it expired. -/
+  retention : Nat := 7 * 86400
   /-- Whether a tap must also verify the approver (a PIN or a fingerprint), not only see them
   touch the key. -/
   requireUserVerification : Bool := false
@@ -253,10 +261,13 @@ def Config.ofToml (source : String) : Except String Config := do
     ttl := ← duration "ttl" 86400
     maxBody := ((a.int? "max_body").getD (10 * 1024 * 1024)).toNat
     maxResult := ((a.int? "max_result").getD (1024 * 1024)).toNat
+    maxPending := ((a.int? "max_pending").getD 32).toNat
+    retention := ← duration "retention" (7 * 86400)
     requireUserVerification := (a.bool? "require_user_verification").getD false
     allowSyncedKeys := (a.bool? "allow_synced_keys").getD false
     notify := (a.arr? "notify").filterMap Json.asString? }
   if approvals.ttl == 0 then throw "`approvals.ttl` must be positive"
+  if approvals.maxPending == 0 then throw "`approvals.max_pending` must be positive"
   pure {
     approvals
     listenHost := host, listenPort := UInt16.ofNat port, mode

@@ -51,6 +51,10 @@ button { font-size: 1rem; padding: .6rem 1.2rem; margin-right: .8rem; border-rad
 #approve { background: #1d6b2c; color: white; border-color: #1d6b2c; }
 #deny { background: #fff; color: #8a1c1c; border-color: #8a1c1c; }
 #status { margin-top: 1rem; font-weight: 600; }
+pre + pre { margin-top: 2px; }
+.hidden { background: #ffd84d; color: #6a2a00; border: 1px solid #b07800; border-radius: 3px; padding: 0 2px; font-weight: 700; }
+.warn { background: #fde8e8; border-left: 4px solid #a11; padding: .5rem .8rem; }
+tr.warn th { color: #a11; }
 .state { display: inline-block; padding: .1rem .5rem; border-radius: 4px; background: #eee; }
 "
 
@@ -107,12 +111,34 @@ document.getElementById('approve')?.addEventListener('click', () => act('approve
 document.getElementById('deny')?.addEventListener('click', () => act('deny'));
 "
 
+/-- Text for HTML, every hidden character (`Approval.hiddenChar`) shown highlighted by its code
+point. -/
+def visibleHtml (s : String) (multiline : Bool) : String :=
+  String.join ((Approval.visiblePieces s multiline).map fun (hidden, t) =>
+    if hidden then s!"<span class=\"hidden\">{t}</span>" else htmlEscape t)
+
+/-- One line of a summary.  Each entry is a block of its own, so that one entry can never look
+like two, nor two like one. -/
+def summaryRow (l : Approval.Line) : String :=
+  let entries := String.join (l.entries.map fun e =>
+    s!"<pre>{visibleHtml e l.multiline}</pre>")
+  s!"<tr{if l.warning then " class=\"warn\"" else ""}><th>{visibleHtml l.label false}</th>\
+    <td>{entries}</td></tr>"
+
 /-- The page an approver opens for a held request. -/
 def approvalPageHtml (config : Config) (h : Approval.Held) (approvers : List Approval.Approver)
     (nonce : String) : String :=
-  let row (label value : String) :=
-    s!"<tr><th>{htmlEscape label}</th><td><pre>{htmlEscape value}</pre></td></tr>"
-  let summary := String.join (h.summary.map fun (l, v) => row l v)
+  let lines := h.summary
+  let summary := String.join (lines.map summaryRow)
+  let warnings :=
+    (if lines.any (·.warning) then
+      ["<p class=\"warn\"><strong>The body is not text.</strong> What it says cannot be shown \
+        here; only its size, its hash and its first bytes are. Approve it only if you know what \
+        those bytes are.</p>"] else []) ++
+    (if lines.any (·.hasHidden) then
+      ["<p class=\"warn\"><strong>This request contains invisible or control characters.</strong> \
+        Each is shown <span class=\"hidden\">highlighted</span> by its code point, where it \
+        stands; what is sent has the character itself.</p>"] else [])
   let details := String.join ([
       ("approval", h.id), ("status", h.status.name), ("service", h.service),
       ("grant", s!"{h.grant} (policy {h.policy})"),
@@ -150,7 +176,7 @@ def approvalPageHtml (config : Config) (h : Approval.Held) (approvers : List App
   let body := s!"<h1>Approve this request?</h1>\n\
     <p>An agent's request was held by the grant <strong>{htmlEscape h.grant}</strong> until a person \
     approves it. It has not been sent.</p>\n\
-    <table>{summary}</table>\n{actions}\n<h2>Details</h2>\n<table class=\"meta\">{details}</table>\n\
+    {String.join warnings}<table>{summary}</table>\n{actions}\n<h2>Details</h2>\n<table class=\"meta\">{details}</table>\n\
     <script type=\"application/json\" id=\"data\">{scriptJson data}</script>"
   htmlPage nonce s!"kleis: approve {h.request.method} {h.request.authority}{h.request.path}?" body
     (if pending && !approvers.isEmpty then approvalScript else "")

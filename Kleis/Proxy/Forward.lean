@@ -432,6 +432,14 @@ def respondHeld (ctx : Context) (client : Net.Stream) (requestId : String) (h : 
         ("x-kleis-approval-status", h.status.name), ("x-kleis-approval-poll", poll)])
   catch _ => pure ()
 
+/-- Delete the held requests done with longer ago than `approvals.retention`, and say so in the
+audit log. -/
+def purgeApprovals (ctx : Context) (metas : List Approval.Meta) (now : Nat) : IO Unit := do
+  for h in ← Approval.purge metas now ctx.config.approvals.retention do
+    if ctx.config.audit then
+      let was := if h.status == .pending then "expired" else h.status.name
+      ctx.audit.append (approvalAudit h now "purged" s!"deleted, {was}, after the retention period")
+
 /-- Hold a request an `approve` policy matched: read the rest of its body, keep it whole with
 the token that made it, tell somebody, and tell the bearer.  Nothing is sent upstream.
 
@@ -456,8 +464,14 @@ def hold (ctx : Context) (job : Job) (requestId : String) (now : Nat) (request :
     bodyPrefix := entity, bodyComplete := true, bodySize := some entity.size }
   let digest := Bytes.toHex (Approval.digest full)
   let revocationIds := choice.outcome.revocationIds
-  let existing := (← Approval.list).find? fun h =>
-    h.status == .pending && !h.expiredAt now && h.ownedBy revocationIds && h.digest == digest
+  -- Only the records' metadata is read here, never the requests: there may be many, and
+  -- their bodies large.
+  let metas ← Approval.listMeta
+  purgeApprovals ctx metas now
+  let existing ← match metas.find? fun m =>
+      m.waiting now && Approval.holds m.revocationIds revocationIds && m.digest == digest with
+    | some m => Approval.load? m.id
+    | none => pure none
   if let some h := existing then
     respondHeld ctx job.client requestId h true
     if ctx.config.audit then
@@ -475,7 +489,13 @@ def hold (ctx : Context) (job : Job) (requestId : String) (now : Nat) (request :
     token := Token.print job.token, revocationIds
     bearer := (Token.bearerOf? job.token).getD "", clientIp := job.clientIp
     request := full, digest }
-  Approval.create held
+  if !(← Approval.createWithin held now ctx.config.approvals.maxPending) then
+    let e := s!"held for approval, but {ctx.config.approvals.maxPending} requests of this \
+      token's already wait for a decision; withdraw one, or wait for them to be decided"
+    refuse job.client 429 requestId e
+    if ctx.config.audit then
+      ctx.audit.append { auditRecord with allowed := false, outcome := s!"not held: {e}" }
+    return
   if ctx.config.audit then
     ctx.audit.append { auditRecord with
       allowed := false

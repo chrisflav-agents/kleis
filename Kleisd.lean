@@ -53,6 +53,7 @@ def main (argv : List String) : IO UInt32 := do
     -- A request that was being sent when the daemon last stopped is not sent again.
     for id in ← Approval.recoverInterrupted do
       Proxy.log s!"kleisd: approval {id} was being sent when kleisd stopped; marked failed"
+    Proxy.purgeApprovals ctx (← Approval.listMeta) (← Store.now)
     Proxy.serve ctx
     return 0
   catch e => fail (toString e)

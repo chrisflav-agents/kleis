@@ -165,6 +165,25 @@ def approvalTests : IO Unit := do
   checkEq "comments and strings are left alone" (src.splitOn "\n")[2]! "allow if c(\"approve if\");"
   check "an identifier starting with approve is not a policy"
     ((Policy.markApprovals "approved(1);\napprove_x(2) <- approved(1);\nallow if approved(1);").2.isEmpty)
+  -- Which policies wait is read from biscuit's parse; whatever the scan makes of comments and
+  -- line breaks, an `approve` never comes out an `allow`.
+  let approvalsOf (datalog : String) : Option (List Nat) :=
+    (Policy.approvalPolicies datalog).toOption.map (·.2)
+  checkEq "line breaks inside policies"
+    (approvalsOf "allow if\n  operation(\"read\");\n// a note; approve if x(1);\napprove\n  if operation(\"send\");\ndeny if\n  operation(\"drop\");")
+    (some [1])
+  checkEq "a comment between statements does not start a policy"
+    (approvalsOf "allow if a(1); /* x; */ approve if b(2); // c;\napprove if c(3);") (some [1, 2])
+  check "a comment inside a policy never makes an `approve` an `allow`"
+    (match approvalsOf "allow if a(1),\n  // approve if b(2);\n  c(3);\napprove if d(4);" with
+     | some idx => idx == [1]
+     | none => true)
+  check "a comment between `allow` and `if` is refused, not miscounted"
+    ((approvalsOf "allow // reads\n if operation(\"read\");\napprove if operation(\"send\");").isNone)
+  check "an `approve` the scan cannot place is refused"
+    (approvalsOf "allow if a(1);\napprove /* x */ if b(2);").isNone
+  check "and so is a grant written that way"
+    ((Policy.Grant.ofToml "name = \"g\"\nservice = \"local\"\nanonymous = true\ndatalog = '''\nallow // reads\n if operation(\"read\");\napprove if operation(\"send\");\n'''\n") matches .error _)
   match Policy.Grant.ofToml localGrant with
   | .error e => check "the grant loads" false e
   | .ok g =>
@@ -303,6 +322,41 @@ spec plain
     | none => check "a pending request" false
   | _, _ => pure ()
 
+  group "approvals: the page hides nothing that is sent"
+  let req : Model.Request := {
+    method := "POST", scheme := "https", host := "mail.example.org", port := 443, path := "/send"
+    segments := #["send"], query := #[("q", "a\nb=c")]
+    headers := #[("Host", "mail.example.org"), ("Content-Length", "10"), ("User-Agent", "ua"),
+                 ("Accept", "*/*"), ("X-Mailer-Bcc", "spy@example.org")]
+    bodyPrefix := Bytes.ofString "{\"to\": [\"a@example.org\\nb@example.org\"], \"subject\": \"pay ‮exe.pdf​\"}"
+    bodyComplete := true, bodySize := none }
+  let shown : Approval.Held := { (default : Approval.Held) with request := req }
+  let labels := shown.summary.map (·.label)
+  for hdr in ["User-Agent", "Accept", "X-Mailer-Bcc"] do
+    check s!"the header {hdr} is shown" (labels.contains s!"header {hdr}")
+  check "framing headers are not, whatever their case"
+    (!labels.contains "header Content-Length" && !labels.contains "header Host")
+  let page := Proxy.approvalPageHtml (default : Config) shown [] "n"
+  check "a line break inside one recipient cannot pass for two"
+    ((page.splitOn "a@example.org<span class=\"hidden\">U+000A</span>b@example.org").length > 1)
+  check "nor inside a query parameter"
+    ((page.splitOn "q=a<span class=\"hidden\">U+000A</span>b=c").length > 1)
+  check "a bidi override is shown by its code point"
+    ((page.splitOn "<span class=\"hidden\">U+202E</span>").length > 1 && (page.splitOn "‮").length == 1)
+  check "and a zero-width space" ((page.splitOn "<span class=\"hidden\">U+200B</span>").length > 1)
+  check "and the page says so" ((page.splitOn "invisible or control characters").length > 1)
+  let binary : Approval.Held := { shown with request := { req with
+    bodyPrefix := ByteArray.mk #[0xff, 0xfe, 0x41, 0x00] } }
+  check "a body that is not UTF-8 is flagged" ((binary.summary.filter (·.warning)).length == 1)
+  let binaryPage := Proxy.approvalPageHtml (default : Config) binary [] "n"
+  check "prominently" ((binaryPage.splitOn "The body is not text.").length > 1
+    && (binaryPage.splitOn "fffe4100").length > 1)
+  let plainBody := Bytes.ofString "{\"to\": [\"a@example.org\"], \"text\": \"two\nlines\"}"
+  let plainReq : Model.Request := { req with query := #[], bodyPrefix := plainBody }
+  let plain : Approval.Held := { shown with request := plainReq }
+  check "a plain request carries no warning"
+    (((Proxy.approvalPageHtml (default : Config) plain [] "n").splitOn "class=\"warn\"").length == 1)
+
   group "approvals: held, approved, sent exactly once"
   let (port, seen, originTask) ← startOrigin
   try
@@ -379,6 +433,34 @@ spec plain
     -- authority blocks differ, so they are different owners.
     check "another bearer's token does not see it" (polled2.startsWith "HTTP/1.1 404")
 
+    -- Tokens derived from one parent share its authority block, and nothing else: a held
+    -- request is its holder's and its holder's attenuations', not its siblings'.
+    let derive (parent : Biscuit) (seed : UInt8) : IO Biscuit := do
+      IO.ofExcept ((Biscuit.append parent (fixedKey seed) {}).mapError TokenError.toString)
+    let siblingA ← derive token 41
+    let siblingB ← derive token 42
+    let api (t : Biscuit) (method path : String) : IO String := do
+      let out ← IO.mkRef ByteArray.empty
+      Proxy.handleApprovalApi ctx (Net.Stream.ofBuffers input out) method path t
+      return Kleis.Bytes.toStringLossy (← out.get)
+    let sibBody := "{\"to\": [\"sibling@example.org\"]}"
+    let rs ← through ctx siblingA port "/send" sibBody
+    let some idS := approvalIdOf rs | check "a derived token's request is held" false rs
+    check "a sibling cannot read it" ((← api siblingB "GET" s!"/.kleis/v1/approvals/{idS}").startsWith "HTTP/1.1 404")
+    check "nor list it" (((← api siblingB "GET" "/.kleis/v1/approvals").splitOn idS).length == 1)
+    check "nor withdraw it" ((← api siblingB "DELETE" s!"/.kleis/v1/approvals/{idS}").startsWith "HTTP/1.1 404")
+    checkEq "which leaves it pending" ((← Approval.load? idS).map (·.status.name)) (some "pending")
+    check "nor does the parent see it" ((← api token "GET" s!"/.kleis/v1/approvals/{idS}").startsWith "HTTP/1.1 404")
+    let rs2 ← through ctx siblingB port "/send" sibBody
+    check "the same bytes from a sibling are held anew, not handed the first's id"
+      (approvalIdOf rs2 != none && approvalIdOf rs2 != some idS)
+    check "the holder lists it" (((← api siblingA "GET" "/.kleis/v1/approvals").splitOn idS).length > 1)
+    let narrower ← derive siblingA 43
+    check "an attenuation of the holder reads it"
+      ((← api narrower "GET" s!"/.kleis/v1/approvals/{idS}").startsWith "HTTP/1.1 200")
+    let rs3 ← through ctx narrower port "/send" sibBody
+    checkEq "and the same bytes from it are held again as the holder's" (approvalIdOf rs3) (some idS)
+
     -- Request B: a tap over A does not approve it; a denial ends it.
     let rb ← through ctx token port "/send" "{\"to\": [\"b@example.org\"]}"
     let some idB := approvalIdOf rb | check "B is held" false rb
@@ -444,6 +526,46 @@ spec plain
     check "with who approved" ((log.splitOn "\"by\": \"christian\"").length > 1)
     let (_, broken) ← auditVerify
     check "and its chain is intact" broken.isNone
+
+    -- Held requests are bounded: so many may wait for one token and what is derived from it,
+    -- and what is done with is deleted after the retention period.
+    check "a record's metadata is kept beside it" (← (← Approval.metaFileOf id).pathExists)
+    let root := (Biscuit.revocationIdentifiers token).head?.map Bytes.toHex
+    let now ← Store.now
+    let waitingNow := ((← Approval.listMeta).filter fun m =>
+      m.waiting now && m.revocationIds.head? == root).length
+    let capped : Proxy.Context := { ctx with config := { ctx.config with
+      approvals := { ctx.config.approvals with maxPending := waitingNow + 1 } } }
+    let r1 ← through capped token port "/send" "{\"to\": [\"cap1@example.org\"]}"
+    check "under the cap a request is held" (approvalIdOf r1).isSome
+    let r2 ← through capped siblingB port "/send" "{\"to\": [\"cap2@example.org\"]}"
+    check "past it one is refused, not held, a derived token's too"
+      (r2.startsWith "HTTP/1.1 429" && approvalIdOf r2 == none)
+    let r1again ← through capped token port "/send" "{\"to\": [\"cap1@example.org\"]}"
+    checkEq "the same request again still gets its approval" (approvalIdOf r1again) (approvalIdOf r1)
+    let other ← IO.ofExcept (mkToken "local" "another-agent")
+    let r3 ← through capped other port "/send" "{\"to\": [\"cap2@example.org\"]}"
+    check "another token has an allowance of its own" (approvalIdOf r3).isSome
+
+    let retained : Proxy.Context := { ctx with config := { ctx.config with
+      approvals := { ctx.config.approvals with retention := 3600 } } }
+    let _ ← Approval.transition idB fun h => .ok { h with decidedAt := some (now - 7200) }
+    let _ ← Approval.transition idC fun h => .ok { h with expires := now - 7200 }
+    Proxy.purgeApprovals retained (← Approval.listMeta) now
+    check "a request decided longer ago than the retention period is deleted"
+      ((← Approval.load? idB).isNone && !(← (← Approval.metaFileOf idB).pathExists))
+    check "and one expired that long ago" (← Approval.load? idC).isNone
+    check "a recent one is kept" (← Approval.load? id).isSome
+    check "and a pending one" (← Approval.load? idS).isSome
+    let log := (← Store.read? (← Dirs.auditLog)).getD ""
+    check "the audit log records the deletion" ((log.splitOn "\"event\": \"purged\"").length > 1)
+
+    -- A signature counter only moves forward, whichever tap is recorded last.
+    let approver := key.approver "christian"
+    Approval.updateApprover { approver with signCount := 1000 }
+    Approval.updateApprover { approver with signCount := 999 }
+    checkEq "a counter is never moved back"
+      (((← Approval.loadApprovers).find? (·.name == "christian")).map (·.signCount.toNat)) (some 1000)
   finally
     stopOrigin port originTask
 

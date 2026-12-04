@@ -52,19 +52,29 @@ def resourceMatch (pattern resource : String) : Option Nat :=
   else if pattern == resource then some 3
   else none
 
-/-- Read the `approve if` policies out of grant datalog.
+/-- What `rewriteApprovals` made of grant datalog. -/
+structure Rewritten where
+  /-- The source, every `approve if` replaced. -/
+  source : String
+  /-- The indices of the policies written `approve`, as the scan counted them. -/
+  approvals : List Nat
+  /-- How many policies — `allow`, `deny` and `approve` — the scan counted. -/
+  policies : Nat
+
+/-- Rewrite the `approve if` policies of grant datalog into `effect if`.
 
 Biscuit has two policy kinds, `allow` and `deny`, and its parser knows only those.  A third
 effect is written `approve if …` and means "allow, once a person has said yes to this one
 request" — so it is an `allow` to biscuit, and which `allow`s are approvals is recorded beside
 it by index.  The datalog is scanned once, statement by statement, skipping strings and
-comments, and every statement that begins with the word `approve` followed by `if` is
-rewritten to `allow if`, padded with spaces to the same length, so that a parse error
-still points at the right offset.  The policies are counted as they go by, so the index is the one biscuit reports
-when the policy matches.
+comments, and every statement that begins with the word `approve` followed by whitespace and
+`if` is rewritten to `effect if`, padded with spaces to the same length, so that a parse error
+still points at the right offset.  A comment does not start a statement: only `;` does.
 
-Returns the rewritten source and the indices of the approval policies. -/
-def markApprovals (source : String) : String × List Nat := Id.run do
+The scan's count is not what decides which policies are approvals (`approvalPolicies` does
+that from what biscuit parsed); it is checked against it, and a grant on which they disagree
+is refused. -/
+def rewriteApprovals (source : String) (effect : String := "allow") : Rewritten := Id.run do
   let cs := source.toList.toArray
   let mut out : Array Char := #[]
   let mut i := 0
@@ -87,6 +97,7 @@ def markApprovals (source : String) : String × List Nat := Id.run do
     match cs[j + 2]? with
     | some c => return if c.isAlphanum || c == '_' then none else some (j + 2)
     | none => return some (j + 2)
+  let replacement := s!"{effect} if".toList.toArray
   for _ in [0:cs.size + 1] do
     if h : i < cs.size then
       let c := cs[i]
@@ -113,7 +124,6 @@ def markApprovals (source : String) : String × List Nat := Id.run do
             i := i + 1
             if d == '\n' then break
           else break
-        atStart := true
       else if c == '/' && cs[i + 1]? == some '*' then
         out := out.push '/' |>.push '*'
         i := i + 2
@@ -126,7 +136,6 @@ def markApprovals (source : String) : String × List Nat := Id.run do
             out := out.push (cs[i]?.getD ' ')
             i := i + 1
           else break
-        atStart := true
       else if isSpace c then
         out := out.push c
         i := i + 1
@@ -139,8 +148,8 @@ def markApprovals (source : String) : String × List Nat := Id.run do
         if let some stop := policyWord i "approve" then
           approvals := approvals.push policyIndex
           policyIndex := policyIndex + 1
-          -- `allow if`, padded to the length of what it replaces.
-          out := out ++ "allow if".toList.toArray ++ Array.replicate (stop - i - 8) ' '
+          -- `effect if`, padded to the length of what it replaces.
+          out := out ++ replacement ++ Array.replicate (stop - i - replacement.size) ' '
           i := stop
         else
           if (policyWord i "allow").isSome || (policyWord i "deny").isSome then
@@ -151,7 +160,46 @@ def markApprovals (source : String) : String × List Nat := Id.run do
         out := out.push c
         i := i + 1
     else break
-  return (String.ofList out.toList, approvals.toList)
+  return { source := String.ofList out.toList, approvals := approvals.toList,
+           policies := policyIndex }
+
+/-- The datalog with its `approve if` policies written `allow if`, and the indices of those
+policies as the scan counted them. -/
+def markApprovals (source : String) : String × List Nat :=
+  let r := rewriteApprovals source
+  (r.source, r.approvals)
+
+/-- Parse grant datalog with its `approve` policies, and say which policies they are.
+
+Which policies are approvals is read from biscuit's own parse, not from the scan: the source is
+parsed twice, once with every `approve` written `allow` and once written `deny`, and the
+approvals are exactly the policies whose kind differs between the two.  Then whatever the scan
+got wrong — a statement boundary, a comment, a count — it cannot make an `approve` into an
+`allow`: a rewritten statement that is not a policy changes no policy's kind, and an `approve`
+the scan missed is left as it is and does not parse.  The scan's own count is required to agree
+all the same, and a grant on which anything disagrees is refused. -/
+def approvalPolicies (source : String) : Except String (Parser.Source × List Nat) := do
+  let asAllow := rewriteApprovals source "allow"
+  let asDeny := rewriteApprovals source "deny"
+  let parse (src : String) : Except String Parser.Source :=
+    match Parser.parseAuthorizer src with
+    | .ok r => pure r
+    | .error e => throw s!"in the grant's datalog: {e}"
+  let allowed ← parse asAllow.source
+  let denied ← parse asDeny.source
+  if allowed.policies.length != denied.policies.length then
+    throw "the grant's `approve` policies could not be told apart from its others; refusing it"
+  let mut approvals : Array Nat := #[]
+  for ((a, d), k) in (allowed.policies.zip denied.policies).zipIdx do
+    match a.kind, d.kind with
+    | .allow, .deny => approvals := approvals.push k
+    | .allow, .allow | .deny, .deny => pure ()
+    | _, _ => throw s!"policy {k} reads differently as an approval; refusing the grant"
+  if approvals.toList != asAllow.approvals || allowed.policies.length != asAllow.policies then
+    throw s!"the grant's datalog has {allowed.policies.length} policies, {approvals.size} of them \
+      `approve`, but reading it found {asAllow.policies} and {asAllow.approvals.length}; \
+      refusing it rather than guess which policies wait for a person"
+  return (allowed, approvals.toList)
 
 /-- A grant. -/
 structure Grant where
@@ -223,20 +271,9 @@ def Grant.ofToml (source : String) : Except String Grant := do
     | some d => match parseDuration? d with
       | some n => pure n
       | none => throw s!"`{d}` is not a duration"
-  let (datalog, approvals) := markApprovals ((j.str? "datalog").getD "")
-  let parsed ← match Parser.parseAuthorizer datalog with
-    | .ok r => pure r
-    | .error e => throw s!"in the grant's datalog: {e}"
+  let (parsed, approvals) ← approvalPolicies ((j.str? "datalog").getD "")
   if parsed.policies.isEmpty then
     throw "a grant with no policy can never allow anything; add `allow if …`"
-  -- An approval is an `allow` that waits; a `deny` written `approve` would be a mistake the
-  -- rewriting cannot make, but the count is checked against what biscuit parsed all the same.
-  for k in approvals do
-    match parsed.policies[k]? with
-    | some p => match p.kind with
-      | .allow => pure ()
-      | _ => throw s!"policy {k} was read as an approval and is not an `allow`"
-    | none => throw s!"policy {k} was read as an approval and there is no such policy"
   let routes ← (j.arr? "credential_route").mapM fun r => do
     let resources := (r.arr? "resources").filterMap Json.asString?
     if resources.isEmpty then throw "a `credential_route` needs `resources`"

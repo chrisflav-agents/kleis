@@ -7,6 +7,7 @@ import Std.Sync.Mutex
 
 ```
 $data/approvals/<id>.json            one held request, owner-only
+$data/approvals/<id>.meta            what is known of it without reading the request (`Meta`)
 $data/approvals/enrol/<hash>.json    a pending enrolment, by the SHA-256 of its code
 $data/approvers.json                 the keys that may approve
 ```
@@ -60,9 +61,76 @@ def freshId : IO String := Store.randomId 16
 /-- The file of an approval. -/
 def fileOf (id : String) : IO System.FilePath := do return (← dir) / s!"{id}.json"
 
+/-- What is known of a held request without reading it: enough to find a bearer's, to count
+them and to clear them out — not the request, whose body may be megabytes.  Written beside the
+record whenever the record is (`save`), so it says what the record says. -/
+structure Meta where
+  id : String
+  status : Status
+  created : Nat
+  expires : Nat
+  decidedAt : Option Nat
+  revocationIds : List String
+  digest : String
+  deriving Inhabited
+
+/-- A record's metadata. -/
+def Held.meta (h : Held) : Meta :=
+  { id := h.id, status := h.status, created := h.created, expires := h.expires
+    decidedAt := h.decidedAt, revocationIds := h.revocationIds, digest := h.digest }
+
+/-- The metadata, as it is stored. -/
+def Meta.toJson (m : Meta) : Json :=
+  .obj [("id", .str m.id), ("status", .str m.status.name),
+        ("created", .num (toString m.created)), ("expires", .num (toString m.expires)),
+        ("decided_at", match m.decidedAt with | some t => .num (toString t) | none => .null),
+        ("revocation_ids", .arr (m.revocationIds.map Json.str)), ("digest", .str m.digest)]
+
+/-- The metadata, read back. -/
+def Meta.ofJson (j : Json) : Option Meta := do
+  let id ← j.str? "id"
+  let status ← (j.str? "status") >>= Status.ofName?
+  pure { id, status, created := ((j.int? "created").getD 0).toNat
+         expires := ((j.int? "expires").getD 0).toNat
+         decidedAt := (j.int? "decided_at").map (·.toNat)
+         revocationIds := (j.arr? "revocation_ids").filterMap Json.asString?
+         digest := (j.str? "digest").getD "" }
+
+/-- Whether nothing more will happen to it: a final status, or pending past its time. -/
+def Meta.done (m : Meta) (now : Nat) : Bool :=
+  m.status.final || (m.status == .pending && now ≥ m.expires)
+
+/-- Whether it waits for a decision. -/
+def Meta.waiting (m : Meta) (now : Nat) : Bool := m.status == .pending && now < m.expires
+
+/-- When it was done with, for `retention`: when it was decided, or else when it expired. -/
+def Meta.doneAt (m : Meta) : Nat := m.decidedAt.getD m.expires
+
+/-- The file of an approval's metadata. -/
+def metaFileOf (id : String) : IO System.FilePath := do return (← dir) / s!"{id}.meta"
+
+/-- Every record's metadata, oldest first.  Only the small files are read; a record written
+before there were any is read whole, once per listing, until it is next saved. -/
+def listMeta : IO (List Meta) := do
+  let files ← Store.listFiles (← dir) "json"
+  let mut out : Array Meta := #[]
+  for f in files do
+    let id := (f.fileStem.getD "")
+    if !validId id then continue
+    let fromMeta ← match ← Store.read? (← metaFileOf id) with
+      | some text => pure ((Json.parse text).toOption >>= Meta.ofJson)
+      | none => pure none
+    match fromMeta with
+    | some m => out := out.push m
+    | none =>
+      if let some text ← Store.read? f then
+        if let .ok h := Json.parse text >>= Held.ofJson then out := out.push h.meta
+  return (out.qsort (fun a b => a.created < b.created)).toList
+
 /-- Write a record. -/
 def save (h : Held) : IO Unit := do
   Store.writeSecret (← fileOf h.id) (Bytes.ofString (Json.render h.toJson))
+  Store.writeSecret (← metaFileOf h.id) (Bytes.ofString (Json.render h.meta.toJson))
 
 /-- Read a record, if there is one by that id. -/
 def load? (id : String) : IO (Option Held) := do
@@ -99,6 +167,37 @@ def transition (id : String) (step : Held → Except String Held) :
 
 /-- Write a new record, under the lock. -/
 def create (h : Held) : IO Unit := lock.atomically (save h)
+
+/-- Write a new record, under the lock, unless `max` requests already wait for a decision for
+tokens sharing its authority block — that is, for the token it was issued as and everything
+derived or attenuated from it, which a bearer can make as many of as it likes.  Whether it was
+written. -/
+def createWithin (h : Held) (now max : Nat) : IO Bool :=
+  lock.atomically do
+    let root := h.revocationIds.head?
+    let waiting := (← listMeta).filter fun m =>
+      m.waiting now && root.isSome && m.revocationIds.head? == root
+    if waiting.length ≥ max then return false
+    save h
+    return true
+
+/-- Delete the records done with `retention` seconds ago or more.  Each is read whole and
+checked again under the lock before it goes, so metadata that is somehow behind its record
+never deletes one still in play.  Returns the records deleted. -/
+def purge (metas : List Meta) (now retention : Nat) : IO (List Held) := do
+  let mut gone : List Held := []
+  for m in metas do
+    if !(m.done now && now ≥ m.doneAt + retention) then continue
+    let deleted ← lock.atomically do
+      match ← (try load? m.id catch _ => pure none) with
+      | none => return none
+      | some h =>
+        if !(h.meta.done now && now ≥ h.meta.doneAt + retention) then return none
+        IO.FS.removeFile (← fileOf h.id)
+        try IO.FS.removeFile (← metaFileOf h.id) catch _ => pure ()
+        return some h
+    if let some h := deleted then gone := h :: gone
+  return gone.reverse
 
 /-- A pending record whose time has passed becomes `expired`.  Returns the record as it now
 stands, and whether this call expired it (so the caller audits that once). -/
@@ -155,11 +254,15 @@ def loadApprovers : IO (List Approver) := do
 def saveApprovers (as : List Approver) : IO Unit := do
   Store.writeSecret (← approversFile) (Bytes.ofString (Json.render (.arr (as.map (·.toJson)))))
 
-/-- Record an approver's signature counter after a tap, under the lock.  Only the counter
+/-- Record an approver's signature counter after a tap, under the lock, never lowering it.  Only the counter
 file is written; the list of keys is the operator's. -/
 def updateApprover (a : Approver) : IO Unit :=
   lock.atomically do
-    let counters := (← loadCounters).filter (·.1 != a.idHex) ++ [(a.idHex, a.signCount.toNat)]
+    -- The larger of the two: a tap that verified against an older counter and finishes last
+    -- must not move the counter back past one already seen.
+    let stored := (← loadCounters).find? (·.1 == a.idHex) |>.map (·.2) |>.getD 0
+    let counters := (← loadCounters).filter (·.1 != a.idHex) ++
+      [(a.idHex, max stored a.signCount.toNat)]
     Store.writeSecret (← countersFile) (Bytes.ofString (Json.render
       (.obj (counters.map fun (k, n) => (k, .num (toString n))))))
 

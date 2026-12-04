@@ -100,8 +100,9 @@ structure Held where
   /-- The bearer's token, printed.  Kept so that an approved request is decided again, as the
   token stands then: revoked or expired, it is not sent. -/
   token : String
-  /-- The token's revocation ids; the first — the authority block's — is what tells whose
-  request this is, for polling and withdrawing. -/
+  /-- The token's revocation ids, one per block, in order.  All of them tell whose request
+  this is, for polling and withdrawing: the authority block alone would not, since tokens
+  derived from one parent (`/.kleis/v1/derive`) share it. -/
   revocationIds : List String
   /-- The bearer, as the token names it, for the page. -/
   bearer : String
@@ -119,12 +120,16 @@ structure Held where
   result : Option Result := none
   deriving Inhabited
 
-/-- The owner of a held request: its token's authority block. -/
-def Held.owner (h : Held) : String := h.revocationIds.headD ""
+/-- Whether a token is the one that made this request, or an attenuation of it: a token's
+blocks are its parent's followed by its own, so the holder's revocation ids are a prefix of
+the caller's exactly when the caller is the holder or was attenuated from it.  A sibling — a
+token derived from the same parent — shares the authority block and differs after it. -/
+def holds (holder caller : List String) : Bool :=
+  !holder.isEmpty && holder.isPrefixOf caller
 
-/-- Whether a token is the one that made this request, or an attenuation of it. -/
+/-- Whether a token, by its revocation ids, may see and withdraw this request (`holds`). -/
 def Held.ownedBy (h : Held) (revocationIds : List String) : Bool :=
-  !h.owner.isEmpty && revocationIds.head? == some h.owner
+  holds h.revocationIds revocationIds
 
 /-- Whether its time has passed. -/
 def Held.expiredAt (h : Held) (now : Nat) : Bool := now ≥ h.expires
@@ -244,46 +249,109 @@ def Held.statusJson (h : Held) (pollUrl pageUrl : String) : Json :=
 A summary is rendered from the stored request and nothing else — not from anything the bearer
 says about it — so what the approver reads is what the tap approves. -/
 
-/-- Headers not worth an approver's attention: framing, and what kleis replaces anyway. -/
-def boringHeaders : List String :=
-  ["host", "content-length", "transfer-encoding", "connection", "accept-encoding",
-   "user-agent", "accept", "proxy-authorization", "authorization", "x-kleis-token",
-   "expect", "keep-alive", "te"]
+/-- Headers that only frame the message, and are not shown: the rest — whatever the bearer
+chose — is sent as it is, so it is shown as it is.  Compared without regard to case. -/
+def framingHeaders : List String :=
+  ["content-length", "transfer-encoding", "connection", "keep-alive", "te", "expect",
+   "proxy-connection", "upgrade", "trailer"]
 
-/-- One line of a summary: a label and its text. -/
-abbrev Line := String × String
+/-- One line of a summary: a label and what it says, entry by entry. -/
+structure Line where
+  label : String
+  /-- The entries: one, or one per element of a list.  Shown one per line. -/
+  entries : List String
+  /-- Whether an entry's line breaks are its own (free text), and shown as line breaks.
+  Otherwise a line break inside an entry is shown escaped, so that it cannot pass for the
+  start of another entry. -/
+  multiline : Bool := false
+  /-- Whether an approver must not miss this line. -/
+  warning : Bool := false
+  deriving Inhabited, BEq, Repr
 
-/-- A JSON value, as an approver reads it: a string as itself, an array of strings one per
-line, anything else as JSON. -/
-def readable : Json → String
-  | .str s => s
+/-- Characters that would not be seen, or would change how what is around them is seen:
+controls, bidirectional overrides and isolates, zero-width and other invisible characters,
+variation selectors and tags.  The page shows each as its code point. -/
+def hiddenChar (c : Char) : Bool :=
+  let n := c.toNat
+  n < 0x20 || (0x7f ≤ n && n ≤ 0x9f) ||
+  n == 0xad || n == 0x34f || n == 0x61c || n == 0x115f || n == 0x1160 ||
+  (0x17b4 ≤ n && n ≤ 0x17b5) || (0x180b ≤ n && n ≤ 0x180f) ||
+  (0x200b ≤ n && n ≤ 0x200f) || (0x2028 ≤ n && n ≤ 0x202e) ||
+  (0x2060 ≤ n && n ≤ 0x206f) || n == 0x3164 || (0xfe00 ≤ n && n ≤ 0xfe0f) ||
+  n == 0xfeff || n == 0xffa0 || (0xfff0 ≤ n && n ≤ 0xfffb) ||
+  (0x1d173 ≤ n && n ≤ 0x1d17a) || (0xe0000 ≤ n && n ≤ 0xe0fff)
+
+/-- A character's code point, as `U+XXXX`. -/
+def codePoint (c : Char) : String :=
+  let hex := (Nat.toDigits 16 c.toNat).asString.toUpper
+  "U+" ++ String.ofList (List.replicate (4 - min 4 hex.length) '0') ++ hex
+
+/-- Pieces of text to show: as they are (`false`), or a hidden character to show by its code
+point (`true`).  A line break is a piece as it is only when `multiline`; a tab always is. -/
+def visiblePieces (s : String) (multiline : Bool) : List (Bool × String) :=
+  let shown (c : Char) := c == '\t' || (multiline && c == '\n')
+  let (acc, cur) := s.foldl (init := (([] : List (Bool × String)), "")) fun (acc, cur) c =>
+    if hiddenChar c && !shown c then
+      ((true, codePoint c) :: (if cur.isEmpty then acc else (false, cur) :: acc), "")
+    else (acc, cur.push c)
+  (if cur.isEmpty then acc else (false, cur) :: acc).reverse
+
+/-- Whether a line has anything that is shown by its code point. -/
+def Line.hasHidden (l : Line) : Bool :=
+  l.entries.any fun e => (visiblePieces e l.multiline).any (·.1)
+
+/-- Text for a terminal, hidden characters as `<U+XXXX>`. -/
+def plainText (s : String) (multiline : Bool) : String :=
+  String.join ((visiblePieces s multiline).map fun (h, t) => if h then s!"<{t}>" else t)
+
+/-- A line's entries for a terminal. -/
+def Line.plain (l : Line) : List String := l.entries.map (plainText · l.multiline)
+
+/-- A JSON value, as an approver reads it: a string as itself (free text), an array of strings
+one entry per element, anything else as JSON. -/
+def readable (label : String) : Json → Line
+  | .str s => { label, entries := [s], multiline := true }
   | .arr items =>
     if items.all (fun i => match i with | .str _ => true | _ => false) then
-      "\n".intercalate (items.filterMap Json.asString?)
-    else Json.render (.arr items)
-  | other => Json.render other
+      { label, entries := items.filterMap Json.asString? }
+    else { label, entries := [Json.render (.arr items)], multiline := true }
+  | other => { label, entries := [Json.render other], multiline := true }
 
 /-- The body, as an approver reads it: the fields of a JSON object one by one (a mail's `to`,
-`cc`, `subject`, `text`, `attachments`), text as text, and anything else by its size and hash. -/
+`cc`, `subject`, `text`, `attachments`), text as text, and anything that is not text flagged as
+such, with its size, its hash and its first bytes in hexadecimal. -/
 def bodyLines (body : Bytes) : List Line :=
   if body.size == 0 then []
   else match String.fromUTF8? body with
-    | none => [("body", s!"{body.size} bytes of binary data, SHA-256 {Bytes.toHex (Sha256.hash body)}")]
+    | none =>
+      let shown := min body.size 512
+      let hex := Bytes.toHex (body.extract 0 shown)
+      let rows := (List.range ((hex.length + 63) / 64)).map fun k =>
+        ((hex.drop (k * 64)).take 64).toString
+      [{ label := "body", warning := true
+         entries := [s!"NOT TEXT: {body.size} bytes that are not UTF-8, so what they say is not shown",
+                     s!"SHA-256 {Bytes.toHex (Sha256.hash body)}",
+                     s!"the first {shown} bytes, in hexadecimal:"] ++ rows }]
     | some text =>
       match Json.parse text with
       | .ok (.obj fields) =>
-        if Json.hasDuplicateKeys (.obj fields) then [("body", text)]
-        else fields.map fun (k, v) => (k, readable v)
-      | _ => [("body", text)]
+        if Json.hasDuplicateKeys (.obj fields) then
+          [{ label := "body", entries := [text], multiline := true }]
+        else fields.map fun (k, v) => readable k v
+      | _ => [{ label := "body", entries := [text], multiline := true }]
 
-/-- The summary of a held request: what it is, where it goes, and what it says. -/
+/-- The summary of a held request: what it is, where it goes, every header it carries but
+those that only frame it, and what it says. -/
 def Held.summary (h : Held) : List Line :=
   let r := h.request
-  let query := if r.query.isEmpty then [] else
-    [("query", "\n".intercalate (r.query.toList.map fun (k, v) => s!"{k}={v}"))]
-  let headers := r.headers.toList.filter fun (k, _) => !boringHeaders.contains k
-  [("method", r.method), ("host", r.authority), ("path", r.path)] ++ query ++
-    headers.map (fun (k, v) => (s!"header {k}", v)) ++ bodyLines r.bodyPrefix
+  let one (label value : String) : Line := { label, entries := [value] }
+  let query : List Line := if r.query.isEmpty then [] else
+    [{ label := "query", entries := r.query.toList.map fun (k, v) => s!"{k}={v}" }]
+  let headers := r.headers.toList.filter fun (k, v) =>
+    let k := k.toLower
+    !framingHeaders.contains k && !(k == "host" && v.toLower == r.authority.toLower)
+  [one "method" r.method, one "host" r.authority, one "path" r.path] ++ query ++
+    headers.map (fun (k, v) => one s!"header {k}" v) ++ bodyLines r.bodyPrefix
 
 /-- A one-line description, for a log line or a notification. -/
 def Held.oneLine (h : Held) : String :=

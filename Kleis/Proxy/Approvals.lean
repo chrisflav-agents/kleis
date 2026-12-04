@@ -245,7 +245,7 @@ private def json (client : Net.Stream) (status : Nat) (body : Json) : IO Unit :=
   client.write (Http.simpleResponse status "application/json" (Json.render body ++ "\n"))
 
 /-- `GET` and `DELETE` under `/.kleis/v1/approvals`, for the bearer: only its own requests,
-those whose token shares an authority block with its. -/
+those held for this token or for one it was attenuated from (`Held.ownedBy`). -/
 def handleApprovalApi (ctx : Context) (client : Net.Stream) (method path : String)
     (token : Biscuit) : IO Unit := do
   let mine := (Biscuit.revocationIdentifiers token).map Bytes.toHex
@@ -254,10 +254,10 @@ def handleApprovalApi (ctx : Context) (client : Net.Stream) (method path : Strin
   if rest.isEmpty || rest == "/" then
     if method != "GET" then return ← json client 405 (.obj [("error", .str "GET only")])
     let mut out : Array Json := #[]
-    for h in ← Approval.list do
-      if h.ownedBy mine then
-        let h := ((← current ctx h.id).getD h)
-        out := out.push (h.statusJson (approvalPoll ctx h.id) (approvalPage ctx h.id))
+    for m in ← Approval.listMeta do
+      if Approval.holds m.revocationIds mine then
+        if let some h ← current ctx m.id then
+          out := out.push (h.statusJson (approvalPoll ctx h.id) (approvalPage ctx h.id))
     return ← json client 200 (.obj [("approvals", .arr out.toList)])
   let some h ← current ctx id
     | return ← json client 404 (.obj [("error", .str "no such approval")])
@@ -313,6 +313,22 @@ private def b64Field (j : Json) (k : String) : Except String Bytes :=
   | some b => .ok b
   | none => .error s!"`{k}` is missing or not base64url"
 
+/-- How many refused taps are audited in a minute, at most.  The approval page takes no token,
+so whoever has a link can post refused taps as fast as they like; past this many, they are
+counted, and the count is audited with the next one logged. -/
+def refusedTapsPerMinute : Nat := 20
+
+/-- The refused taps of the current minute: when it began, how many were audited, and how many
+were not. -/
+initialize refusedTaps : IO.Ref (Nat × Nat × Nat) ← IO.mkRef (0, 0, 0)
+
+/-- Whether to audit a refused tap now, and how many went unaudited before it. -/
+def admitRefusedTap (now : Nat) : IO (Option Nat) :=
+  refusedTaps.modifyGet fun (start, logged, dropped) =>
+    let (start, logged) := if now ≥ start + 60 then (now, 0) else (start, logged)
+    if logged < refusedTapsPerMinute then (some dropped, (start, logged + 1, 0))
+    else (none, (start, logged, dropped + 1))
+
 /-- `POST /.kleis/approve/<id>`: a tap, verified, and acted on. -/
 def decide (ctx : Context) (id : String) (body : Json) (clientIp : String) :
     IO (Nat × Json) := do
@@ -342,8 +358,11 @@ def decide (ctx : Context) (id : String) (body : Json) (clientIp : String) :
   match Approval.confirm (relyingParty ctx) approvers id action requestDigest assertion with
   | .error e =>
     if ctx.config.audit then
-      ctx.audit.append { approvalAudit h now "refused-tap" s!"a tap was refused: {e}" with
-        clientIp }
+      if let some dropped ← admitRefusedTap now then
+        let more := if dropped == 0 then "" else
+          s!" ({dropped} more refused taps were not logged before this one)"
+        ctx.audit.append { approvalAudit h now "refused-tap" s!"a tap was refused: {e}{more}" with
+          clientIp }
     return (403, .obj [("error", .str e)])
   | .ok (confirmed, approver) =>
     Approval.updateApprover approver

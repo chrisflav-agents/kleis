@@ -408,9 +408,10 @@ def cmdApproval (args : Args) : IO Unit := do
     say s!"  grant    {h.grant} (policy {h.policy}), service {h.service}, bearer {h.bearer}"
     say s!"  digest   {h.digest}"
     if let some who := h.decidedBy then say s!"  decided  by {who} at {h.decidedAt.getD 0}"
-    for (label, value) in h.summary do
-      say s!"  {label}:"
-      for line in value.splitOn "\n" do say s!"      {line}"
+    for line in h.summary do
+      say s!"  {Approval.plainText line.label false}:{if line.warning then " (!)" else ""}"
+      for entry in line.plain do
+        for l in entry.splitOn "\n" do say s!"      {l}"
     if let some r := h.result then
       say s!"  result   {(r.status.map toString).getD "not sent"}{(r.error.map (": " ++ ·)).getD ""}"
   | _ =>
