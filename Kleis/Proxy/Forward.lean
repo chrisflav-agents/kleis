@@ -390,8 +390,8 @@ and its failure is logged, never the bearer's problem. -/
 def notifyHeld (ctx : Context) (h : Approval.Held) : IO Unit := do
   let page := approvalPage ctx h.id
   let stderr ← IO.getStderr
-  let until := (LeanBiscuit.Time.formatRfc3339 h.expires).getD (toString h.expires)
-  stderr.putStrLn s!"kleis: approval {h.id} pending until {until}: {h.oneLine} — {page}"
+  let expiry := (LeanBiscuit.Time.formatRfc3339 h.expires).getD (toString h.expires)
+  stderr.putStrLn s!"kleis: approval {h.id} pending until {expiry}: {h.oneLine} — {page}"
   stderr.flush
   match ctx.config.approvals.notify with
   | [] => pure ()

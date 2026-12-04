@@ -35,6 +35,20 @@ def enrolDir : IO System.FilePath := do return (← dir) / "enrol"
 /-- The registered keys. -/
 def approversFile : IO System.FilePath := do return (← Dirs.data) / "approvers.json"
 
+/-- The keys' signature counters, by credential id, apart from the keys themselves: the daemon
+moves a counter on every tap, and if it rewrote `approvers.json` to do so it could put back a
+key that `kleis approver remove` had just taken out. -/
+def countersFile : IO System.FilePath := do return (← dir) / "counters.json"
+
+/-- The counters, by credential id (hex). -/
+private def loadCounters : IO (List (String × Nat)) := do
+  match ← Store.read? (← countersFile) with
+  | none => return []
+  | some text =>
+    match Json.parse text with
+    | .ok (.obj fields) => return fields.filterMap fun (k, v) => (Json.asInt? v).map (k, ·.toNat)
+    | _ => return []
+
 /-- Whether a string is an approval id: 32 lowercase hexadecimal digits.  Checked before an
 id from a URL is made into a path. -/
 def validId (id : String) : Bool :=
@@ -128,8 +142,11 @@ def loadApprovers : IO (List Approver) := do
   | some text =>
     match Json.parse text with
     | .ok (.arr items) =>
+      let counters ← loadCounters
       items.mapM fun j => match Approver.ofJson j with
-        | .ok a => pure a
+        | .ok a =>
+          let seen := ((counters.find? (·.1 == a.idHex)).map (·.2)).getD 0
+          pure { a with signCount := (max a.signCount.toNat seen).toUInt32 }
         | .error e => throw (IO.userError s!"approvers.json: {e}")
     | .ok _ => throw (IO.userError "approvers.json is not an array")
     | .error e => throw (IO.userError s!"approvers.json does not read: {e}")
@@ -138,11 +155,13 @@ def loadApprovers : IO (List Approver) := do
 def saveApprovers (as : List Approver) : IO Unit := do
   Store.writeSecret (← approversFile) (Bytes.ofString (Json.render (.arr (as.map (·.toJson)))))
 
-/-- Replace one approver's record — its signature counter, after a tap — under the lock. -/
+/-- Record an approver's signature counter after a tap, under the lock.  Only the counter
+file is written; the list of keys is the operator's. -/
 def updateApprover (a : Approver) : IO Unit :=
   lock.atomically do
-    let as ← loadApprovers
-    saveApprovers (as.map fun b => if b.credentialId == a.credentialId then a else b)
+    let counters := (← loadCounters).filter (·.1 != a.idHex) ++ [(a.idHex, a.signCount.toNat)]
+    Store.writeSecret (← countersFile) (Bytes.ofString (Json.render
+      (.obj (counters.map fun (k, n) => (k, .num (toString n))))))
 
 /-- Add an approver, under the lock.  A credential id already registered is refused. -/
 def addApprover (a : Approver) : IO (Except String Unit) :=
