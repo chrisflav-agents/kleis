@@ -152,6 +152,18 @@ allow if grant("echo-only");
 '''
 EOF
 
+cat > "$KLEIS_HOME/config/grants/held.toml" <<'EOF'
+name         = "held-echo"
+service      = "demo"
+credential   = "demo/token"
+max_lifetime = "1h"
+
+datalog = '''
+check if operation("echo");
+approve if grant("held-echo");
+'''
+EOF
+
 echo "== configuration"
 printf 'upstream-secret-42' | "$KLEIS" credential add demo/token --service demo --secret - >/dev/null
 check $? "install a credential"
@@ -164,6 +176,8 @@ ECHO_TOKEN="$("$KLEIS" token issue --grant echo-only --bearer ci@test --ttl 1h)"
 check $? "issue a token for the echo grant"
 READ_TOKEN="$("$KLEIS" token issue --grant read-only --bearer ci@test --ttl 1h)"
 check $? "issue a token for the read-only grant"
+HELD_TOKEN="$("$KLEIS" token issue --grant held-echo --bearer agent@test --ttl 1h)"
+check $? "issue a token for the grant that holds"
 
 # ---------------------------------------------------------------- the daemon
 "$KLEISD" > "$WORK/kleisd.log" 2>&1 &
@@ -199,6 +213,50 @@ CODE="$(curl -s -o "$WORK/body" -w '%{http_code}' -H "Proxy-Authorization: Beare
 [ "$CODE" = "403" ]; check $? "a request outside the grant gets 403" "got $CODE"
 grep -q 'check if operation' "$WORK/body"
 check $? "and the refusal quotes the failed check" "$(cat "$WORK/body")"
+
+echo
+echo "== approvals"
+CODE="$(curl -s -D "$WORK/held-headers" -o "$WORK/held-body" -w '%{http_code}' \
+  -H "Proxy-Authorization: Bearer $HELD_TOKEN" -H 'content-type: application/json' \
+  -d '{"to": ["someone@example.org"], "subject": "<b>hello</b>"}' "$BASE/echo")"
+[ "$CODE" = "403" ]; check $? "a request an approve policy matches is held, answered 403" "got $CODE"
+grep -q 'has not been sent' "$WORK/held-body"
+check $? "and the bearer is told it was not sent" "$(cat "$WORK/held-body")"
+APPROVAL="$(tr -d '\r' < "$WORK/held-headers" | sed -n 's/^x-kleis-approval: //p')"
+[ -n "$APPROVAL" ]; check $? "the answer names the approval" "$(cat "$WORK/held-headers")"
+grep -q "approval $APPROVAL pending" "$WORK/kleisd.log"
+check $? "the daemon logs a link to the approval page" "$(tail -5 "$WORK/kleisd.log")"
+"$KLEIS" approval list | grep -q "$APPROVAL"
+check $? "kleis approval list shows it"
+OUT="$(curl -s -H "Proxy-Authorization: Bearer $HELD_TOKEN" "http://127.0.0.1:$KLEIS_PORT/.kleis/v1/approvals/$APPROVAL")"
+echo "$OUT" | grep -q '"status": "pending"'
+check $? "the bearer polls it: pending" "$OUT"
+CODE="$(curl -s -o /dev/null -w '%{http_code}' -H "Proxy-Authorization: Bearer $ECHO_TOKEN" \
+  "http://127.0.0.1:$KLEIS_PORT/.kleis/v1/approvals/$APPROVAL")"
+[ "$CODE" = "404" ]; check $? "another bearer cannot see it" "got $CODE"
+CODE="$(curl -s -D "$WORK/page-headers" -o "$WORK/page" -w '%{http_code}' \
+  "http://127.0.0.1:$KLEIS_PORT/.kleis/approve/$APPROVAL")"
+[ "$CODE" = "200" ] && grep -q 'someone@example.org' "$WORK/page" && grep -q '&lt;b&gt;hello' "$WORK/page"
+check $? "the approval page needs no token and shows the request, escaped" "got $CODE"
+grep -qi "frame-ancestors 'none'" "$WORK/page-headers"
+check $? "and may not be framed" "$(cat "$WORK/page-headers")"
+grep -q 'No key is enrolled' "$WORK/page"
+check $? "with no key enrolled, it says how to enrol one"
+CODE="$(curl -s -o "$WORK/tap" -w '%{http_code}' -H 'content-type: application/json' \
+  -d '{"action": "approve", "credential_id": "AA", "client_data": "AA", "authenticator_data": "AA", "signature": "AA"}' \
+  "http://127.0.0.1:$KLEIS_PORT/.kleis/approve/$APPROVAL")"
+[ "$CODE" = "403" ]; check $? "a forged tap is refused" "got $CODE: $(cat "$WORK/tap")"
+LINK="$("$KLEIS" approver enrol --name test-key | tail -1)"
+echo "$LINK" | grep -q "/.kleis/enrol#"
+check $? "kleis approver enrol prints a one-time link" "$LINK"
+CODE="$(curl -s -o "$WORK/enrol" -w '%{http_code}' "http://127.0.0.1:$KLEIS_PORT/.kleis/enrol")"
+[ "$CODE" = "200" ] && grep -q 'Enrol security key' "$WORK/enrol"
+check $? "the enrolment page is served" "got $CODE"
+OUT="$(curl -s -X DELETE -H "Proxy-Authorization: Bearer $HELD_TOKEN" "http://127.0.0.1:$KLEIS_PORT/.kleis/v1/approvals/$APPROVAL")"
+echo "$OUT" | grep -q '"status": "withdrawn"'
+check $? "the bearer withdraws it" "$OUT"
+grep -q '"event": "withdrawn"' "$KLEIS_HOME/data/audit.log"
+check $? "and the audit log records each step"
 
 echo
 echo "== a real git push"
