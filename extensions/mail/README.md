@@ -60,6 +60,13 @@ spec secretary
 files, so its `send` sends text -- unless it is handed the id of a file another token staged
 on the same account (see below).
 
+Mail to anybody else can be held for the owner's yes rather than refused: add `approve send`
+below the `allow send` line, and a send the `allow` line does not admit waits for a tap on a
+security key on kleis's approval page, which shows its recipients, subject, text and
+attachment ids ([docs/design/approvals.md](../../docs/design/approvals.md)). The client is told
+`403` with the approval id; the gateway keeps a staged file for an hour, so a mail with
+attachments must be approved within it.
+
 ## The vocabulary
 
 | operation | group | what |
