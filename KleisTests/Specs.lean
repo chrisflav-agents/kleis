@@ -54,7 +54,7 @@ spec alice
 "
 
 /-- A registry of the shipped extensions, these accounts, and these specs. -/
-private def registryWith (specs : List String) (grants : List String := []) :
+def registryWith (specs : List String) (grants : List String := []) :
     IO Service.Registry := do
   let credentials : Array Credential.Record := #[
     account "mail/christian" "mail",
@@ -75,7 +75,7 @@ private def registryWith (specs : List String) (grants : List String := []) :
          extensions := (exts.map (·.1)).toArray
          specs := compiled.toArray }
 
-private def specToken (specs : List String) (grants : List String := [])
+def specToken (specs : List String) (grants : List String := [])
     (checks : List Builder.Check := []) : Except String Biscuit := do
   let (t, _) ← Token.issue (fixedKey 7)
     { grants, specs, bearer := "test", lifetime := 3600, extraChecks := checks }

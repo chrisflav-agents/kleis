@@ -1,0 +1,450 @@
+import KleisTests.Specs
+
+/-! # Approvals
+
+The `approve` effect, the held-request lifecycle, and the binding of a tap to the bytes it
+approves — run end to end through the real proxy path (`Proxy.forward`), against a local origin
+that counts what reaches it, with a software P-256 "security key" signing the assertions a
+browser would post. -/
+
+namespace KleisTests
+
+open Kleis LeanBiscuit
+open LeanBiscuit.Token (Biscuit)
+
+/-- A service on the loopback, for a local origin. -/
+private def localManifest : String :=
+"name  = \"local\"
+hosts = [\"127.0.0.1\"]
+
+[[decoder]]
+media   = [\"application/json\"]
+decoder = \"json\"
+
+[[route]]
+match = \"POST 127.0.0.1 /send\"
+emit  = ['operation(\"send\")']
+
+[[route]]
+match = \"POST 127.0.0.1 /note\"
+emit  = ['operation(\"note\")']
+"
+
+/-- A grant that holds every send for approval and lets notes through. -/
+private def localGrant : String :=
+"name = \"local\"
+service = \"local\"
+anonymous = true
+datalog = '''
+// A comment saying approve if nothing; and a string \"approve if\" that is not a policy.
+note_text(\"approve if\") <- operation(\"note\");
+approve if operation(\"send\");
+allow if operation(\"note\");
+'''
+"
+
+/-- A software authenticator: a P-256 key, and its counter. -/
+private structure Key where
+  secret : Bytes
+  credentialId : Bytes
+  counter : IO.Ref Nat
+
+private def mkKey (seed : UInt8) : IO Key := do
+  return { secret := Bytes.ofList (List.replicate 31 0 ++ [seed])
+           credentialId := Bytes.ofString s!"test-key-{seed}", counter := ← IO.mkRef 0 }
+
+private def Key.approver (k : Key) (name : String) : Approval.Approver :=
+  { name, credentialId := k.credentialId
+    publicKey := { algorithm := .es256, bytes := (P256.publicKeyOfSecret k.secret).get! }
+    signCount := 0, backupEligible := false, userHandle := Proxy.enrolUserHandle, created := 0 }
+
+/-- What a browser would post after the key signed `challenge` for `origin` and `rpId`. -/
+private def Key.assert (k : Key) (challenge : Bytes) (origin rpId : String)
+    (flags : UInt8 := 0x01) : IO Json := do
+  let n ← k.counter.modifyGet fun c => (c + 1, c + 1)
+  let clientData := Bytes.ofString s!"\{\"type\":\"webauthn.get\",\"challenge\":\"{WebAuthn.Base64Url.encode challenge}\",\"origin\":\"{origin}\",\"crossOrigin\":false}"
+  let authData := Sha256.hash (Bytes.ofString rpId) ++ ByteArray.mk #[flags] ++ (Approval.u64be n).extract 4 8
+  let signature := (P256.sign k.secret (authData ++ Sha256.hash clientData)).get!
+  return .obj [("credential_id", .str (Base64.encodeUrl k.credentialId)),
+               ("client_data", .str (Base64.encodeUrl clientData)),
+               ("authenticator_data", .str (Base64.encodeUrl authData)),
+               ("signature", .str (Base64.encodeUrl signature))]
+
+/-- An origin on the loopback that answers every request `201 ok` and counts them, until it
+is sent `STOP`. -/
+private def startOrigin : IO (Nat × IO.Ref (List String) × Task (Except IO.Error Unit)) := do
+  let (server, port16) ← Net.Tcp.listen "127.0.0.1" 0
+  let port := port16.toNat
+  let seen ← IO.mkRef ([] : List String)
+  let task ← IO.asTask (prio := .dedicated) do
+    let mut running := true
+    for _ in [0:100] do
+      if !running then break
+      let conn ← Net.Tcp.accept server
+      let mut buf := ByteArray.empty
+      for _ in [0:1000] do
+        let chunk ← conn.read 65536
+        if chunk.size == 0 then break
+        buf := buf ++ chunk
+        let text := Kleis.Bytes.toStringLossy buf
+        if text.startsWith "STOP" then break
+        match Str.splitOnce? text "\r\n\r\n" with
+        | some (head, body) =>
+          let len := ((head.splitOn "\r\n").findSome? fun l =>
+            let l := Str.toLowerAscii l
+            if l.startsWith "content-length:" then (Str.trim (l.drop 15).toString).toNat? else none).getD 0
+          if body.utf8ByteSize ≥ len then break
+        | none => pure ()
+      let text := Kleis.Bytes.toStringLossy buf
+      if text.startsWith "STOP" then running := false
+      else
+        seen.modify (· ++ [text])
+        try conn.write (Bytes.ofString "HTTP/1.1 201 Created\r\ncontent-type: text/plain\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+        catch _ => pure ()
+      conn.close
+  return (port, seen, task)
+
+private def stopOrigin (port : Nat) (task : Task (Except IO.Error Unit)) : IO Unit := do
+  let c ← Net.Tcp.connect "127.0.0.1" (UInt16.ofNat port)
+  c.write (Bytes.ofString "STOP")
+  c.close
+  let _ ← IO.wait task
+
+/-- A context over an in-memory registry, for a daemon on `listenPort` whose approval page is
+on `http://localhost:<listenPort>`. -/
+private def testContext (listenPort : Nat) : IO Proxy.Context := do
+  let manifest ← IO.ofExcept (Service.Manifest.ofToml localManifest)
+  let grant ← IO.ofExcept (Policy.Grant.ofToml localGrant)
+  let root ← match (fixedKey 7).publicKey with
+    | .ok k => pure k
+    | .error _ => throw (IO.userError "no root key")
+  return {
+    config := { (default : Config) with
+      listenPort := UInt16.ofNat listenPort, upstreamIdleSeconds := 0 }
+    registry := ← IO.mkRef { manifests := #[manifest], grants := #[grant] }
+    rootPublic := root
+    ca := ← Ca.Cache.create (← Ca.loadOrCreateRoot)
+    clientCtx := ← Net.Tls.mkClientContext ""
+    credentials := ← Credential.Cache.create
+    revocations := ← IO.mkRef { ids := [] }
+    counter := ← IO.mkRef 0
+    audit := ← AuditLog.create
+    pool := ← Proxy.Pool.create 0
+    memory := ← Proxy.Memory.load
+    declared := ← IO.mkRef #[] }
+
+/-- Send one request through `Proxy.forward`, as a client would, and return what it was told. -/
+private def through (ctx : Proxy.Context) (token : Biscuit) (port : Nat) (path body : String) :
+    IO String := do
+  let raw := s!"POST http://127.0.0.1:{port}{path} HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\n\
+    content-type: application/json\r\ncontent-length: {body.utf8ByteSize}\r\n\r\n{body}"
+  let (wire, consumed) ← match Http.readRequest (Bytes.ofString raw) with
+    | .done w c => pure (w, c)
+    | _ => throw (IO.userError "the test request does not parse")
+  let input ← IO.mkRef ByteArray.empty
+  let output ← IO.mkRef ByteArray.empty
+  let job : Proxy.Job := {
+    client := Net.Stream.ofBuffers input output, wire
+    pipelined := Bytes.drop (Bytes.ofString raw) consumed, scheme := "http", tunnel := none
+    token, clientIp := "127.0.0.1" }
+  let _ ← Proxy.forward ctx job
+  return Kleis.Bytes.toStringLossy (← output.get)
+
+/-- The approval id a held response names. -/
+private def approvalIdOf (response : String) : Option String :=
+  (response.splitOn "\r\n").findSome? fun l =>
+    if l.startsWith "x-kleis-approval: " then some (l.drop 18).toString else none
+
+def approvalTests : IO Unit := do
+  group "approvals: the `approve` effect"
+  let (src, idx) := Policy.markApprovals
+    "approve if a(1);\n// approve if b(2);\nallow if c(\"approve if\");\n/* deny if */ deny if d(3);\napprove  if e(4);"
+  checkEq "approve policies are found by index" idx [0, 3]
+  checkEq "and written as allow, padded to their length"
+    ((src.splitOn "\n").headD "") "allow if   a(1);"
+  checkEq "comments and strings are left alone" (src.splitOn "\n")[2]! "allow if c(\"approve if\");"
+  check "an identifier starting with approve is not a policy"
+    ((Policy.markApprovals "approved(1);\napprove_x(2) <- approved(1);\nallow if approved(1);").2.isEmpty)
+  match Policy.Grant.ofToml localGrant with
+  | .error e => check "the grant loads" false e
+  | .ok g =>
+    checkEq "the grant records its approval policy" g.approvals [0]
+    checkEq "and keeps both policies" g.policies.length 2
+
+  -- Decided through the authorizer.
+  let manifest ← IO.ofExcept (Service.Manifest.ofToml localManifest)
+  let grant ← IO.ofExcept (Policy.Grant.ofToml localGrant)
+  let registry : Service.Registry := { manifests := #[manifest], grants := #[grant] }
+  let token ← IO.ofExcept (mkToken "local" "agent")
+  let held := choose registry token "POST" "127.0.0.1" "/send" "{\"to\": [\"x@example.org\"]}"
+    (some "application/json")
+  match held with
+  | .error e => check "a send is decided" false e
+  | .ok c =>
+    check "a send is held, not allowed" (c.outcome.held && !c.outcome.allowed)
+    check "it carries no authorization, only a pending request"
+      (c.outcome.authorized.isNone && c.outcome.pending.isSome)
+    check "the reason says so" ((c.reason.splitOn "held").length > 1)
+  match choose registry token "POST" "127.0.0.1" "/note" "{}" (some "application/json") with
+  | .error e => check "a note is decided" false e
+  | .ok c => check "a note is allowed outright" (c.outcome.allowed && c.outcome.authorized.isSome)
+  match choose registry token "POST" "127.0.0.1" "/other" "{}" (some "application/json") with
+  | .error e => check "an unrouted request is decided" false e
+  | .ok c => check "an unrouted request is still refused" (!c.outcome.decided)
+
+  -- A spec: mail within the domain goes, anything else is held, nothing else is sent.
+  group "approvals: `approve` lines in a spec"
+  let spec := "
+spec clerk
+  max_ttl 8h
+  account mail/christian
+    allow read
+    allow send where recipient all ends_with \"@merten.dev\"
+    approve send
+"
+  match ← (try pure (some (← registryWith [spec])) catch e => do
+      check "the spec with an approve line compiles" false (toString e); pure none) with
+  | none => pure ()
+  | some reg =>
+    let tok ← IO.ofExcept (specToken ["clerk"])
+    let send (body : String) := choose reg tok "POST" "kleis-mail" "/send" body (some "application/json")
+    let verdict (c : Except String Policy.Choice) : String := match c with
+      | .ok c => if c.outcome.allowed then "allow" else if c.outcome.held then "approve" else "deny"
+      | .error e => s!"error {e}"
+    checkEq "within the domain: sent" (verdict (send "{\"to\": [\"a@merten.dev\"], \"text\": \"t\"}")) "allow"
+    checkEq "outside it: held" (verdict (send "{\"to\": [\"a@example.org\"], \"text\": \"t\"}")) "approve"
+    checkEq "mixed: held, not sent"
+      (verdict (send "{\"to\": [\"a@merten.dev\"], \"bcc\": [\"spy@example.org\"], \"text\": \"t\"}")) "approve"
+    checkEq "reading is unaffected"
+      (verdict (choose reg tok "GET" "kleis-mail" "/mailboxes" "")) "allow"
+    checkEq "what no line admits is refused"
+      (verdict (choose reg tok "POST" "kleis-mail" "/mailboxes/INBOX/messages/1/move" "{\"to\": \"x\"}"
+        (some "application/json"))) "deny"
+  let noApprove := "
+spec plain
+  max_ttl 8h
+  account mail/christian
+    allow send where recipient all ends_with \"@merten.dev\"
+"
+  match ← (try pure (some (← registryWith [noApprove])) catch _ => pure none) with
+  | none => check "a spec without approve lines compiles" false
+  | some reg =>
+    let tok ← IO.ofExcept (specToken ["plain"])
+    let plainSend := choose reg tok "POST" "kleis-mail" "/send" "{\"to\": [\"a@example.org\"]}"
+      (some "application/json")
+    match plainSend with
+    | .ok c => check "without an approve line, outside the domain is refused, not held" (!c.outcome.decided)
+    | .error e => check "decided" false e
+
+  group "approvals: what a tap is bound to"
+  let req (body : String) : Model.Request :=
+    { method := "POST", scheme := "http", host := "127.0.0.1", port := 9, path := "/send"
+      segments := #["send"], query := #[], headers := #[("content-type", "application/json")]
+      bodyPrefix := Bytes.ofString body, bodyComplete := true, bodySize := some body.utf8ByteSize }
+  let a := req "{\"to\": [\"a@example.org\"]}"
+  let b := req "{\"to\": [\"b@example.org\"]}"
+  check "different bodies, different digests" (Approval.digest a != Approval.digest b)
+  check "a header changes the digest"
+    (Approval.digest a != Approval.digest { a with headers := a.headers.push ("x-a", "b") })
+  check "the path changes the digest"
+    (Approval.digest a != Approval.digest { a with segments := #["sent"], path := "/sent" })
+  check "a body split differently between fields does not collide"
+    (Approval.digest { a with method := "POSTx", path := "y" } != Approval.digest { a with method := "POST", path := "xy" })
+  let da := Approval.digest a
+  check "approve and deny have different challenges"
+    (Approval.challenge "i" .approve da != Approval.challenge "i" .deny da)
+  check "two approvals of the same bytes have different challenges"
+    (Approval.challenge "i" .approve da != Approval.challenge "j" .approve da)
+
+  let key ← mkKey 5
+  let other ← mkKey 6
+  let origin := "http://localhost:8080"
+  let rp : WebAuthn.RelyingParty := { id := "localhost", origins := [origin], requireUserVerification := false }
+  let approvers := [key.approver "christian"]
+  let assertionOf (j : Json) : WebAuthn.AssertionResponse :=
+    { credentialId := ((j.str? "credential_id") >>= Base64.decodeUrl?).get!
+      clientDataJSON := ((j.str? "client_data") >>= Base64.decodeUrl?).get!
+      authenticatorData := ((j.str? "authenticator_data") >>= Base64.decodeUrl?).get!
+      signature := ((j.str? "signature") >>= Base64.decodeUrl?).get!, userHandle := none }
+  let overA ← key.assert (Approval.challenge "id-a" .approve da) origin "localhost"
+  let confirmA := Approval.confirm rp approvers "id-a" .approve da (assertionOf overA)
+  check "a tap over request A approves A" confirmA.isOk
+  check "the same tap does not approve request B (other bytes)"
+    (!(Approval.confirm rp approvers "id-a" .approve (Approval.digest b) (assertionOf overA)).isOk)
+  check "nor another approval of the same bytes"
+    (!(Approval.confirm rp approvers "id-b" .approve da (assertionOf overA)).isOk)
+  let denyA ← key.assert (Approval.challenge "id-a" .deny da) origin "localhost"
+  check "a denial is not an approval"
+    (!(Approval.confirm rp approvers "id-a" .approve da (assertionOf denyA)).isOk)
+  let untouched ← key.assert (Approval.challenge "id-a" .approve da) origin "localhost" (flags := 0)
+  check "a key that was not touched approves nothing"
+    (!(Approval.confirm rp approvers "id-a" .approve da (assertionOf untouched)).isOk)
+  let elsewhere ← key.assert (Approval.challenge "id-a" .approve da) "https://evil.example" "localhost"
+  check "an assertion made on another origin approves nothing"
+    (!(Approval.confirm rp approvers "id-a" .approve da (assertionOf elsewhere)).isOk)
+  let stranger ← other.assert (Approval.challenge "id-a" .approve da) origin "localhost"
+  check "a key that is not enrolled approves nothing"
+    (!(Approval.confirm rp approvers "id-a" .approve da (assertionOf stranger)).isOk)
+  match confirmA with
+  | .error _ => pure ()
+  | .ok (_, moved) =>
+    check "a replayed tap is refused once the counter has moved on"
+      (!(Approval.confirm rp [moved] "id-a" .approve da (assertionOf overA)).isOk)
+  -- The release: only on a tap over the very bytes the decision is about.
+  match held, confirmA with
+  | .ok c, .ok (conf, _) =>
+    match c.outcome.pending with
+    | some p =>
+      check "a tap over other bytes releases nothing" (!(p.release conf).isOk)
+      let overP ← key.assert (Approval.challenge "id-p" .approve (Approval.digest p.request)) origin "localhost"
+      match Approval.confirm rp approvers "id-p" .approve (Approval.digest p.request) (assertionOf overP) with
+      | .ok (cp, _) => check "a tap over the held bytes releases them" (p.release cp).isOk
+      | .error e => check "a tap over the held bytes verifies" false e
+    | none => check "a pending request" false
+  | _, _ => pure ()
+
+  group "approvals: held, approved, sent exactly once"
+  let (port, seen, originTask) ← startOrigin
+  try
+    let ctx ← testContext 8080
+    let _ ← Approval.removeApprovers "christian"
+    let _ ← Approval.addApprover (key.approver "christian")
+    let originUrl := ctx.config.approvalOrigin
+    checkEq "the approval page defaults to localhost" originUrl "http://localhost:8080"
+    checkEq "and the relying party to its host" ctx.config.approvalRpId "localhost"
+
+    let response ← through ctx token port "/send" "{\"to\": [\"a@example.org\"], \"subject\": \"hi\", \"text\": \"<script>x</script>\"}"
+    check "a held request is answered 403" (response.startsWith "HTTP/1.1 403")
+    let some id := approvalIdOf response
+      | check "and names its approval" false response
+    check "the answer says it was not sent" ((response.splitOn "has not been sent").length > 1)
+    checkEq "nothing reached the origin" (← seen.get).length 0
+    let some h ← Approval.load? id | check "the held request is stored" false
+    checkEq "it is pending" h.status.name "pending"
+    checkEq "its body is kept whole" (Kleis.Bytes.toStringLossy h.request.bodyPrefix)
+      "{\"to\": [\"a@example.org\"], \"subject\": \"hi\", \"text\": \"<script>x</script>\"}"
+    check "the token rides apart from the stored headers"
+      (!h.request.headers.any (·.1 == "proxy-authorization"))
+    checkEq "its digest is the digest of what is kept" h.digest (Bytes.toHex (Approval.digest h.request))
+    let again ← through ctx token port "/send" "{\"to\": [\"a@example.org\"], \"subject\": \"hi\", \"text\": \"<script>x</script>\"}"
+    checkEq "the same bytes again get the same approval" (approvalIdOf again) (some id)
+
+    -- The page shows the request, escaped.
+    let page := Proxy.approvalPageHtml ctx.config h (← Approval.loadApprovers) "n"
+    check "the page shows the recipient" ((page.splitOn "a@example.org").length > 1)
+    check "and escapes what the bearer wrote" ((page.splitOn "<script>x</script>").length == 1
+      && (page.splitOn "&lt;script&gt;x&lt;/script&gt;").length > 1)
+
+    -- A note goes straight through.
+    let note ← through ctx token port "/note" "{}"
+    check "an allowed request is forwarded" (note.startsWith "HTTP/1.1 201")
+    checkEq "and reaches the origin" (← seen.get).length 1
+
+    -- Approve with a tap over the stored bytes.
+    let digest := Approval.digest h.request
+    let tap ← key.assert (Approval.challenge id .approve digest) originUrl "localhost"
+    let (status, answer) ← Proxy.decide ctx id (match tap with
+      | .obj fs => .obj (("action", .str "approve") :: fs) | j => j) "127.0.0.1"
+    checkEq "the tap is accepted" status 200
+    checkEq "the request is executed" (answer.str? "status") (some "executed")
+    let sends := (← seen.get).filter (·.startsWith "POST /send")
+    checkEq "the origin received it once" sends.length 1
+    check "with exactly the approved body"
+      (sends.all fun s => (s.splitOn "\"subject\": \"hi\"").length > 1)
+    let some h ← Approval.load? id | check "still stored" false
+    checkEq "the result is kept" ((h.result.bind (·.status))) (some 201)
+    checkEq "with the origin's body" ((h.result.map fun r => Kleis.Bytes.toStringLossy r.body)) (some "ok")
+    checkEq "and who approved" h.decidedBy (some "christian")
+
+    -- A second tap, however valid, does not send it again.
+    let tap2 ← key.assert (Approval.challenge id .approve digest) originUrl "localhost"
+    let (status2, _) ← Proxy.decide ctx id (match tap2 with
+      | .obj fs => .obj (("action", .str "approve") :: fs) | j => j) "127.0.0.1"
+    checkEq "a second approval is refused" status2 409
+    checkEq "and the origin still received it once"
+      ((← seen.get).filter (·.startsWith "POST /send")).length 1
+
+    -- The bearer polls.
+    let input ← IO.mkRef ByteArray.empty
+    let output ← IO.mkRef ByteArray.empty
+    Proxy.handleApprovalApi ctx (Net.Stream.ofBuffers input output) "GET" s!"/.kleis/v1/approvals/{id}" token
+    let polled := Kleis.Bytes.toStringLossy (← output.get)
+    check "the bearer polls the result" ((polled.splitOn "\"executed\"").length > 1
+      && (polled.splitOn "\"body_text\": \"ok\"").length > 1)
+    let strangerToken ← IO.ofExcept (mkToken "local" "someone-else")
+    let output2 ← IO.mkRef ByteArray.empty
+    Proxy.handleApprovalApi ctx (Net.Stream.ofBuffers input output2) "GET" s!"/.kleis/v1/approvals/{id}" strangerToken
+    let polled2 := Kleis.Bytes.toStringLossy (← output2.get)
+    -- Two tokens minted from one fixed key for one grant differ only in their bearer; their
+    -- authority blocks differ, so they are different owners.
+    check "another bearer's token does not see it" (polled2.startsWith "HTTP/1.1 404")
+
+    -- Request B: a tap over A does not approve it; a denial ends it.
+    let rb ← through ctx token port "/send" "{\"to\": [\"b@example.org\"]}"
+    let some idB := approvalIdOf rb | check "B is held" false rb
+    let some hb ← Approval.load? idB | check "B is stored" false
+    let wrong ← key.assert (Approval.challenge id .approve digest) originUrl "localhost"
+    let (sw, _) ← Proxy.decide ctx idB (match wrong with
+      | .obj fs => .obj (("action", .str "approve") :: fs) | j => j) "127.0.0.1"
+    checkEq "a tap over request A does not approve request B" sw 403
+    checkEq "B is still pending" ((← Approval.load? idB).map (·.status.name)) (some "pending")
+    let deny ← key.assert (Approval.challenge idB .deny (Approval.digest hb.request)) originUrl "localhost"
+    let (sd, ad) ← Proxy.decide ctx idB (match deny with
+      | .obj fs => .obj (("action", .str "deny") :: fs) | j => j) "127.0.0.1"
+    checkEq "a denial is accepted" sd 200
+    checkEq "and B is denied" (ad.str? "status") (some "denied")
+    let late ← key.assert (Approval.challenge idB .approve (Approval.digest hb.request)) originUrl "localhost"
+    let (sl, _) ← Proxy.decide ctx idB (match late with
+      | .obj fs => .obj (("action", .str "approve") :: fs) | j => j) "127.0.0.1"
+    checkEq "a denied request cannot be approved" sl 409
+    checkEq "and was never sent" ((← seen.get).filter (·.startsWith "POST /send")).length 1
+
+    -- Request C expires.
+    let rc ← through ctx token port "/send" "{\"to\": [\"c@example.org\"]}"
+    let some idC := approvalIdOf rc | check "C is held" false rc
+    let _ ← Approval.transition idC fun h => .ok { h with expires := h.created }
+    let some hc ← Proxy.current ctx idC | check "C is stored" false
+    checkEq "past its ttl it is expired" hc.status.name "expired"
+    let tapC ← key.assert (Approval.challenge idC .approve (Approval.digest hc.request)) originUrl "localhost"
+    let (sc, _) ← Proxy.decide ctx idC (match tapC with
+      | .obj fs => .obj (("action", .str "approve") :: fs) | j => j) "127.0.0.1"
+    checkEq "an expired request cannot be approved" sc 409
+
+    -- Request D is withdrawn by its bearer.
+    let rd ← through ctx token port "/send" "{\"to\": [\"d@example.org\"]}"
+    let some idD := approvalIdOf rd | check "D is held" false rd
+    let output3 ← IO.mkRef ByteArray.empty
+    Proxy.handleApprovalApi ctx (Net.Stream.ofBuffers input output3) "DELETE" s!"/.kleis/v1/approvals/{idD}" token
+    checkEq "the bearer may withdraw it" ((← Approval.load? idD).map (·.status.name)) (some "withdrawn")
+
+    -- Request E was being sent when the daemon stopped: never sent again.
+    let re ← through ctx token port "/send" "{\"to\": [\"e@example.org\"]}"
+    let some idE := approvalIdOf re | check "E is held" false re
+    let _ ← Approval.transition idE fun h => .ok { h with status := .approved }
+    let marked ← Approval.recoverInterrupted
+    check "an interrupted send is found on startup" (marked.contains idE)
+    checkEq "and marked failed" ((← Approval.load? idE).map (·.status.name)) (some "failed")
+
+    -- A revoked token's held request is not sent, even when approved.
+    let rf ← through ctx token port "/send" "{\"to\": [\"f@example.org\"]}"
+    let some idF := approvalIdOf rf | check "F is held" false rf
+    let some hf ← Approval.load? idF | check "F is stored" false
+    ctx.revocations.set { ids := hf.revocationIds }
+    let tapF ← key.assert (Approval.challenge idF .approve (Approval.digest hf.request)) originUrl "localhost"
+    let (_, af) ← Proxy.decide ctx idF (match tapF with
+      | .obj fs => .obj (("action", .str "approve") :: fs) | j => j) "127.0.0.1"
+    checkEq "a request whose token was revoked since is not sent" (af.str? "status") (some "failed")
+    checkEq "and the origin never saw it" ((← seen.get).filter (·.startsWith "POST /send")).length 1
+    ctx.revocations.set { ids := [] }
+
+    -- The audit log has the story.
+    let log := (← Store.read? (← Dirs.auditLog)).getD ""
+    for event in ["held", "approved", "executed", "denied", "expired", "withdrawn", "failed"] do
+      check s!"the audit log records `{event}`" ((log.splitOn s!"\"event\": \"{event}\"").length > 1)
+    check "with who approved" ((log.splitOn "\"by\": \"christian\"").length > 1)
+    let (_, broken) ← auditVerify
+    check "and its chain is intact" broken.isNone
+  finally
+    stopOrigin port originTask
+
+end KleisTests

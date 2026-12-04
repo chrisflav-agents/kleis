@@ -205,7 +205,7 @@ def policyTests : IO Unit := do
     check "the failed check is named"
       (checks.any fun c => (c.splitOn "refs/heads/dev/").length > 1)
       (String.intercalate "; " checks)
-  | .allow _ => check "the failed check is named" false
+  | _ => check "the failed check is named" false
 
   -- The regression that a `check all` grant hides: a push is two requests, and
   -- the first one carries no ref updates at all.
