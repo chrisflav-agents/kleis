@@ -151,10 +151,12 @@ private def reviewRegistry : IO Service.Registry := do
 /-- A task token from a spec, as `/.kleis/v1/derive` writes it: the task's facts in the
 authority block. -/
 private def taskToken (spec : String) (facts : List String)
-    (issuedBy : Option String := some "orchestra") : Except String Biscuit := do
+    (issuedBy : Option String := some "orchestra") (checks : List Builder.Check := []) :
+    Except String Biscuit := do
   let facts ← facts.mapM Token.factOfSource
   let (t, _) ← Token.issue (fixedKey 7)
-    { grants := [], specs := [spec], bearer := "orchestra:t-1", lifetime := 3600, issuedBy, extraFacts := facts }
+    { grants := [], specs := [spec], bearer := "orchestra:t-1", lifetime := 3600, issuedBy
+      extraFacts := facts, extraChecks := checks }
     1700000000 (fixedKey 9)
   pure t
 
@@ -215,6 +217,158 @@ private def costlyWithin (facts : Nat) : List (String × String) :=
    ("ref updates", "{\"updates\":" ++
       list (n / 6) "{\"ref\":\"refs/heads/x\",\"create\":true,\"delete\":true}" ++ "}"),
    ("nesting 63 deep", String.join (List.replicate 63 "[") ++ "1" ++ String.join (List.replicate 63 "]"))]
+
+/-- A narrowing to repositories, on the review job's token: what elan and lake reach through
+kleis, and what would show the reviewed repository's later history. -/
+private def repositoryTests : IO Unit := do
+  group "a narrowing to repositories"
+  let rr ← reviewRegistry
+  let (_, ghm) ← shipped "github" []
+  let compiled (lines : List String) : IO (List Builder.Check) :=
+    match Narrow.compile rr lines with
+    | .ok cs => pure cs
+    | .error e => throw (IO.userError e)
+  let refused (lines : List String) : Bool := (Narrow.compile rr lines).toOption.isNone
+  let task := ["task_fork(\"bot\", \"proj\")", "task_upstream(\"up\", \"proj\")", "task_issue(7)"]
+  let tokenWith (lines : List String) : IO Biscuit := do
+    match taskToken "reviewer" task (checks := ← compiled lines) with
+    | .ok t => pure t
+    | .error e => throw (IO.userError e)
+  let toolchains := ["github: repositories leanprover/lean4, leanprover-community/batteries"]
+  let eval := ["services: diff-reviewer, github", "github: only discover, fetch, download"]
+    ++ toolchains
+  let tokR ← tokenWith toolchains
+  let tokE ← tokenWith eval
+  let oid := String.ofList (List.replicate 40 'a')
+  let pkt (payload : String) : String :=
+    let hex := Str.toHex (payload.utf8ByteSize + 4)
+    String.ofList (List.replicate (4 - hex.length) '0') ++ hex ++ payload
+  let fetchBody := pkt s!"want {oid}\n" ++ "0000" ++ pkt "done\n"
+  let gh (t : Biscuit) (method host path : String) (body : String := "") :=
+    spentOn (choose rr t method host path body
+      (if body.isEmpty then none else some "application/json"))
+  let discover (t : Biscuit) (repo : String) :=
+    gh t "GET" "github.com" s!"/{repo}.git/info/refs?service=git-upload-pack"
+  let fetch (t : Biscuit) (repo : String) :=
+    spentOn (choose rr t "POST" "github.com" s!"/{repo}.git/git-upload-pack" fetchBody
+      (some "application/x-git-upload-pack-request"))
+  let lean := "/leanprover/lean4/releases/download/v4.33.1/lean-4.33.1-linux.tar.zst"
+  let anon := some "-"
+  checkEq "it compiles to two rejects" (← compiled toolchains).length 2
+  checkEq "a fetch the grant allows, before any narrowing"
+    (fetch (← tokenWith []) "leanprover-community/mathlib4") anon
+  -- The case of the evaluation: the diff-reviewer service and the toolchain's downloads.
+  checkEq "the toolchain's download is allowed" (gh tokE "GET" "github.com" lean) anon
+  checkEq "a dependency's ref advertisement" (discover tokE "leanprover-community/batteries") anon
+  checkEq "and its fetch" (fetch tokE "leanprover-community/batteries") anon
+  checkEq "and its release archive"
+    (gh tokE "GET" "github.com" "/leanprover-community/batteries/releases/download/v1/b.tgz")
+    anon
+  checkEq "named in another case, it is the same repository"
+    (fetch tokE "LeanProver-Community/Batteries") anon
+  checkEq "the reviewed repository is not fetched" (fetch tokE "leanprover-community/mathlib4") none
+  checkEq "nor its refs advertised" (discover tokE "leanprover-community/mathlib4") none
+  checkEq "nor in another case" (fetch tokE "LeanProver-Community/Mathlib4") none
+  checkEq "nor its archive downloaded"
+    (gh tokE "GET" "github.com" "/leanprover-community/mathlib4/archive/refs/heads/master.tar.gz")
+    none
+  checkEq "nor its tarball from codeload"
+    (gh tokE "GET" "codeload.github.com" "/leanprover-community/mathlib4/tar.gz/refs/heads/master")
+    none
+  checkEq "nor a release of it"
+    (gh tokE "GET" "github.com" "/leanprover-community/mathlib4/releases/download/v1/m.tar.gz") none
+  checkEq "a name that only begins as a listed one is another"
+    (fetch tokE "leanprover-community/batteries2") none
+  -- In production `Model.Request.ofWire` refuses a path with a control character before any
+  -- of this; `choose` builds the request directly, so the narrowing is seen to refuse it too.
+  checkEq "and so is one with more after a line break"
+    (gh tokE "GET" "github.com" "/leanprover/lean4%0Ax/releases/download/v1/x.tar.zst") none
+  checkEq "an API read of a listed repository is refused by `only`"
+    (gh tokE "GET" "api.github.com" "/repos/leanprover/lean4") none
+  checkEq "the job still reaches the platform"
+    (spentOn (choose rr tokE "GET" "reviews.example" "/api/agent/v1/repos/up/proj/pulls/7"))
+    (some "diff-reviewer/agent")
+  check "and the token still holds where there is no request" (holdsWithoutRequest tokE)
+  -- `repositories` alone: every operation the grant allows, on the listed repositories only.
+  checkEq "alone, an API read of a listed repository is allowed"
+    (gh tokR "GET" "api.github.com" "/repos/leanprover/lean4/releases") anon
+  checkEq "of another, not" (gh tokR "GET" "api.github.com" "/repos/leanprover-community/mathlib4")
+    none
+  checkEq "nor its pull requests"
+    (gh tokR "GET" "api.github.com" "/repos/leanprover-community/mathlib4/pulls/1") none
+  for path in ["/user", "/search/commits?q=repo:leanprover-community/mathlib4",
+               "/users/someone/repos", "/rate_limit"] do
+    checkEq s!"a request about no repository is refused: {path}"
+      (gh tokR "GET" "api.github.com" path) none
+    checkEq s!"which the grant allows without the narrowing: {path}"
+      (gh (← tokenWith []) "GET" "api.github.com" path) anon
+  checkEq "and so is a GraphQL query"
+    (gh tokR "POST" "api.github.com" "/graphql" "{\"query\":\"query { viewer { login } }\"}") none
+  check "a request about no repository says so"
+    ((ghm.lacking (ghm.contribute {
+        method := "GET", scheme := "https", host := "api.github.com", port := 443, path := "/user"
+        segments := #["user"], query := #[], headers := #[], bodyPrefix := ByteArray.empty
+        bodyComplete := true, bodySize := some 0 } none)).any
+      (Builder.Predicate.print ·.predicate == "request_lacks(\"repository\")"))
+  check "and one about a repository does not"
+    (!(ghm.lacking (ghm.contribute {
+        method := "GET", scheme := "https", host := "api.github.com", port := 443
+        path := "/repos/a/b", segments := #["repos", "a", "b"], query := #[], headers := #[]
+        bodyPrefix := ByteArray.empty, bodyComplete := true, bodySize := some 0 } none)).any
+      (Builder.Predicate.print ·.predicate == "request_lacks(\"repository\")"))
+  let svcF := Facts.fact "request_service" [.str "github"]
+  let repoF (o r : String) := Facts.fact "repository" [.str o, .str r]
+  check "a request about a listed repository and another is refused"
+    (!holdsWith [svcF, repoF "leanprover" "lean4", repoF "leanprover-community" "mathlib4"] tokR)
+  check "one about a listed repository alone is not"
+    (holdsWith [svcF, repoF "leanprover" "lean4"] tokR)
+  check "the reject reads it" (!holdsWith [Facts.fact "request_service" [.str "github"],
+    Facts.fact "request_lacks" [.str "repository"]] tokR)
+  check "but only for the service narrowed" (holdsWith [Facts.fact "request_service" [.str "mail"],
+    Facts.fact "request_lacks" [.str "repository"]] tokR)
+  check "a narrowing to repositories alone still holds where there is no request"
+    (holdsWithoutRequest tokR)
+  -- Narrowings accumulate: a later line cannot widen an earlier one.
+  let tokBoth ← tokenWith ["github: repositories leanprover/lean4", "github: repositories a/b"]
+  checkEq "two lists are their intersection" (gh tokBoth "GET" "github.com" lean) none
+  checkEq "another service in `services:` is refused"
+    (gh (← tokenWith ["services: diff-reviewer"]) "GET" "github.com" lean) none
+  for bad in ["github: repositories", "github: repositories ,", "github: repositories lean4",
+              "github: repositories a/b/c", "github: repositories -a/b", "github: repositories a/.",
+              "github: repositories a/b.git", "github: repositories a b/c",
+              "github: repositories a/b\")", "fax: repositories a/b"] do
+    check s!"refused: {bad}" (refused [bad])
+  let reg ← registryWith [secretary]
+  check "refused for a service that says of no request what repository it is about"
+    (Narrow.compile reg ["mail: repositories a/b"]).toOption.isNone
+  check "accepted for another that does" (!refused ["diff-reviewer: repositories up/proj"])
+  -- A manifest the second reject could not be enforced on is refused, not narrowed in name.
+  -- `none` if the manifest does not load, so that a refusal is not a typo in the test.
+  let forgeCompiles (emit : String) (extra : String := "") : Option Bool :=
+    let src := "name = \"forge\"\nhosts = [\"forge.example\"]\n" ++ extra ++
+      "\n[credential]\nprovider = \"static\"\n" ++
+      "[[route]]\nmatch = \"GET forge.example /{owner}/{repo}/{n:int}/{rest*}\"\n" ++
+      "capture = { b = \"body:x\", h = \"header:x-h\" }\n" ++
+      "emit = ['operation(\"read\")', " ++ emit ++ "]\n"
+    match Service.Manifest.ofToml src with
+    | .ok m =>
+      some (Narrow.compile { manifests := #[m], grants := #[] } ["forge: repositories a/b"]).isOk
+    | .error _ => none
+  let pair := "'repository($owner, $repo)'"
+  checkEq "a forge emitting `repository(owner, repo)` may be narrowed" (forgeCompiles pair)
+    (some true)
+  checkEq "and of a string header and the rest of the path"
+    (forgeCompiles "'repository($h, $rest)'") (some true)
+  for (why, emit, extra) in [
+      ("one emitting `repository` of one term", "'repository($owner)'", ""),
+      ("one emitting it of an integer", "'repository($owner, $n)'", ""),
+      ("one emitting it of a body field, which may be any type", "'repository($owner, $b)'", ""),
+      ("one also emitting one of three terms", pair ++ ", 'repository($owner, $repo, $repo)'", ""),
+      ("one that does not count it among its resources", pair, "resources = [\"organization\"]"),
+      ("one stating it of every request", pair, "datalog = 'repository(\"a\", \"b\");'"),
+      ("one deriving it by a rule", pair,
+        "datalog = 'repository($o, $r) <- request_host($o), request_path($r);'")] do
+    checkEq s!"refused for {why}" (forgeCompiles emit extra) (some false)
 
 def specTests : IO Unit := do
   group "the shipped extensions load and agree with their manifests"
@@ -1018,6 +1172,8 @@ spec clerk
   check "and no manifest may emit operation(\"unrouted\") itself"
     (Service.Manifest.ofToml ("name = \"x\"\nhosts = [\"x.example\"]\n[credential]\nprovider = \"static\"\n" ++
       "[[route]]\nmatch = \"GET * /\"\nemit = ['operation(\"unrouted\")']\n")).toOption.isNone
+
+  repositoryTests
 
   group "a request's framing does not depend on how it arrives"
   let feedIn (data : Bytes) (piece : Nat) : IO Net.Stream := do

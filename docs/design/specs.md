@@ -352,6 +352,56 @@ request. A reject fires only on a request to that service, so the token still ho
 else — including at the admin endpoints and passthrough, where `tokenHolds` evaluates a token's
 checks with no request facts at all, and where a `check if request_service(…)` would have failed.
 
+Two more forms confine the token rather than an operation:
+
+```
+services: diff-reviewer, github
+github: repositories leanprover/lean4, leanprover-community/batteries
+```
+
+`services:` refuses a request to any service it does not name (`reject if request_service($s),
+!["diff-reviewer", "github"].contains($s);`); passthrough belongs to no service and is not
+affected. `repositories` refuses a request to the service about any other repository, and one
+about none at all:
+
+```
+reject if request_service("github"), repository($o, $r),
+  !($o + "/" + $r).matches("^[lL][eE][aA][nN]…[4]$|^[lL][eE][aA][nN]…[sS]$");
+reject if request_service("github"), request_lacks("repository");
+```
+
+GitHub reads names without regard to case, so each letter is matched in either case and every
+other character as a one-character class, anchored at both ends. `request_lacks(p)` is asserted by
+kleis for each of the manifest's `resources` predicates the request has no fact under, since
+datalog cannot ask whether a fact is absent: without it, `GET /user`, a search or a GraphQL query
+would pass a narrowing that only rejects the wrong repositories. Names are checked as GitHub
+checks them (`owner/name`; letters, digits and `-` for an owner, and also `.` and `_` for a name),
+an empty list is refused, and so is the form for a service on whose manifest it could not be
+enforced: whose routes never emit `repository`, or emit it with other than two strings; whose
+`resources` do not include it (`["repository"]` when unset, the list `request_lacks` is asserted
+for); or which states it as a static fact or derives it by a rule, which `request_lacks` does not
+see.
+
+**Keep forks out of the list.** GitHub serves objects and archives across a whole fork network:
+through any repository of it, `archive/<sha>` or a fetch's `want <oid>` may return another's
+commits. Never list a fork of a repository the token must not reach, nor the repository such a
+fork was made from.
+
+Narrowings accumulate as an intersection. For a review job that may download its Lean toolchain
+and its dependencies, and nothing else of GitHub:
+
+```
+services: diff-reviewer, github
+github: only discover, fetch, download
+github: repositories leanprover/lean4, leanprover-community/batteries
+```
+
+A download of a `leanprover/lean4` release and a fetch of batteries go through; a fetch or an
+archive of `leanprover-community/mathlib4` does not, nor does any API read. Passthrough hosts are
+untouched: the release redirects to `release-assets.githubusercontent.com`, which a configuration
+with `passthrough = ["*"]` lets through — as it lets through `raw.githubusercontent.com`, whose
+files no GitHub narrowing reaches.
+
 A service the narrowing does not mention is not narrowed. Groups are expanded at derive time; a
 spec edited during the task does not change the narrowing.
 

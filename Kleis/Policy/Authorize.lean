@@ -204,6 +204,7 @@ def bodyFacts (b : Body) (limit : Nat) : List Facts.Fact :=
 /-- Assemble the authorizer for a request. -/
 def assemble (i : Input) : AuthorizerBuilder :=
   let bodyValue := i.body.value?
+  let contributed := i.manifest.contribute i.request bodyValue
   let facts :=
     Facts.ofRequest i.request
       -- Which manifest claimed the request: what a narrowing names a service by
@@ -212,7 +213,10 @@ def assemble (i : Input) : AuthorizerBuilder :=
       ++ [⟨⟨"request_service", [.str i.manifest.name]⟩⟩]
       ++ Facts.ambient i.now i.clientIp i.requestId
       ++ bodyFacts i.body i.manifest.maxBodyFacts
-      ++ i.manifest.contribute i.request bodyValue
+      ++ contributed
+      -- What the request is not about (`request_lacks("repository")`), which datalog
+      -- cannot ask: so that a narrowing to some repositories refuses a request about none.
+      ++ i.manifest.lacking contributed
       ++ i.remembered
       ++ i.grant.facts
   -- Guards the authorizer imposes rather than leaving to the grant.  They

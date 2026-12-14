@@ -349,6 +349,14 @@ request with no `operation` fact at all would have passed it. And it is refused
 outright, so a grant that tests only facts every request has cannot allow, by
 not mentioning it, a request nobody has said the meaning of.
 
+`request_lacks(p)` is the other fact kleis asserts so that a narrowing has something
+to reject: one for each of the manifest's `resources` predicates the request has no
+fact under (`Service.Manifest.lacking`). Datalog cannot ask whether a fact is absent,
+so `GET /user` on GitHub carries `request_lacks("repository")`, and a narrowing to
+some repositories refuses it with `reject if request_service("github"),
+request_lacks("repository")` where a reject over `repository($o, $r)` would never
+fire. Being a fact kleis adds, nothing a token or a grant adds can take it away.
+
 And one policy, appended last, so that a grant whose policies all fail to match
 denies rather than falling through:
 
@@ -502,7 +510,11 @@ An issuer allowed a spec makes a token per task with `POST /.kleis/v1/derive`, w
 facts in an authority block kleis writes, exactly as `/tokens` does; or narrows a token it was
 handed, with a block of checks and no facts. A narrowing is `reject if request_service(…)`
 rather than `check if`, because a token's checks are also evaluated with no request at all
-(`Proxy.tokenHolds`). Every token has a **card**, prose generated from the spec, and a
+(`Proxy.tokenHolds`). It confines a service to some operations (`mail: only read`), a token
+to some services (`services: mail, github`), or a service to some repositories (`github:
+repositories leanprover/lean4, leanprover-community/batteries`, matched without regard to case,
+and refusing every request about no repository); several lines accumulate as an intersection.
+Every token has a **card**, prose generated from the spec, and a
 **setup**, what a sandbox needs to use it with ordinary clients, both served to its bearer.
 
 An account of a service whose servers vary (Zulip, CalDAV) names its hosts

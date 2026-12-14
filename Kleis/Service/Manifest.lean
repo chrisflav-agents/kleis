@@ -342,6 +342,19 @@ def Manifest.resourcesOf (m : Manifest) (facts : List Builder.Fact) : List Strin
         | _ => none
       if parts.isEmpty then none else some ("/".intercalate parts)
 
+/-- `request_lacks(name)` for each of the manifest's `resources` predicates that no fact
+here is under: what the request is *not* about, said as a fact.
+
+Datalog cannot ask whether a fact is absent, so a narrowing to some repositories could
+reject a request about another repository but not one about none at all — `GET /user`,
+a search, a GraphQL query. kleis computes the absence instead, and asserts it; a
+`reject if request_lacks("repository")` then fires on exactly those requests. A fact
+anyone else adds cannot take it away, and `request_` is reserved to the proxy. -/
+def Manifest.lacking (m : Manifest) (facts : List Builder.Fact) : List Builder.Fact :=
+  m.resourceNames.eraseDups.filterMap fun n =>
+    if facts.any (·.predicate.name == n) then none
+    else some ⟨⟨"request_lacks", [.str n]⟩⟩
+
 /-- The owner of what a request is about: the first string term of the first fact
 under one of the manifest's `resources` predicates — `repository(owner, repo)`,
 `new_repository(org, name)`, `organization(org)` — taken as the term itself rather

@@ -171,7 +171,21 @@ returns what a sandbox needs to use the token with ordinary clients — a placeh
 An issuer allowed a spec (`specs = ["secretary"]`) makes a token per task with
 `POST /.kleis/v1/derive`: from the spec, with the task's facts and a narrowing
 (`"mail: only read"`), or from a token handed in, narrowed further. Each has one revocation id
-of its own. [docs/design/specs.md](docs/design/specs.md) is the design.
+of its own. A narrowing line is one of
+
+- `mail: only read, flag` — the service's requests are confined to those operations or groups;
+- `services: mail, github` — the token reaches no other service (passthrough is not a service);
+- `github: repositories leanprover/lean4, leanprover-community/batteries` — the service's
+  requests are confined to those repositories, named without regard to case, and a request
+  about no repository at all (`GET /user`, a search, GraphQL) is refused.
+
+Lines accumulate: each takes something away, and none gives anything back. A repository
+narrowing confines what kleis forwards to the service; a host the configuration lets through
+as passthrough — `raw.githubusercontent.com` under `passthrough = ["*"]` — is a blind tunnel
+it does not reach. And since GitHub serves objects and archives across a whole fork network
+(`archive/<sha>`, a fetch's `want <oid>`), never list a fork of a repository the token must not
+reach, nor the repository it was forked from. [docs/design/specs.md](docs/design/specs.md) is the
+design.
 
 ## Requests that wait for a yes
 
