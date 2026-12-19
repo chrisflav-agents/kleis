@@ -159,7 +159,7 @@ spec secretary
 Each `account` block compiles into one grant (`kleis spec compile secretary` prints it). A
 token names the spec — `kleis token issue --spec secretary` — and the spec is resolved per
 request, so editing it changes what every token naming it may do. Operation names, groups and
-fields come from the service's **extension** (`extensions/`: GitHub, Zulip, CalDAV, mail), so a
+fields come from the service's **extension** (`extensions/`: GitHub, Zulip, CalDAV, Google Calendar, mail), so a
 typo is a load error rather than a policy that allows nothing. An account of a service whose
 servers vary (Zulip, CalDAV) names its hosts, and is never spent on another.
 

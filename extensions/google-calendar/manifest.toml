@@ -1,0 +1,124 @@
+# A service manifest for Google Calendar: the Calendar API v3 on www.googleapis.com.
+#
+# What it covers: listing the calendars the account sees and its settings, reading a calendar
+# and its events, and inserting, changing and deleting events -- each its own operation, so a
+# spec grants exactly what it means. Every route that is about a calendar emits `calendar($id)`
+# with the id as it is in the path (`primary` is an id of its own, the account's own calendar),
+# and every one about an event `event($id)`.
+#
+# A Google Meet link is asked for in the event itself (`conferenceData.createRequest` with
+# `conferenceSolutionKey.type = "hangoutsMeet"`) together with the query parameter
+# `conferenceDataVersion=1`. Nothing here reads query parameters to decide, so that needs no
+# route of its own: it is an insert, or an update, like any other.
+#
+# What it does not cover, and so refuses (`operation("unrouted")`, whatever the grant): every
+# other Google API on this host -- Gmail, Drive, the rest -- and, in Calendar, creating, clearing,
+# sharing (ACL) and deleting calendars, subscribing to them, moving an event to another calendar
+# (`events/{id}/move`: a write to a calendar the path does not name), importing events, push
+# notification channels (`watch`, which would send changes to a URL of the caller's choosing),
+# free/busy queries, and the batch endpoint, whose body is a multipart of requests no route reads.
+#
+# The credential is OAuth 2.0: a refresh token (and the client's secret) exchanged at Google's
+# token endpoint for an access token, which kleis caches until shortly before it expires and
+# sends as `Authorization: Bearer`. See README.md for the credential's declaration.
+#
+# Note on TOML: a key written after a `[[route]]` header belongs to *that* table. Document-level
+# settings therefore go at the top, before any header.
+
+name  = "google-calendar"
+hosts = ["www.googleapis.com"]
+modes = ["connect"]
+
+# An event's body is small: a summary, a description, times, attendees, a conference request.
+# 512 facts are some hundred attendees; a body past either limit is refused, not relayed unread.
+max_body_facts    = 512
+max_decode_prefix = 262144
+
+# What a request is about, for routing credentials (a grant's `credential_route`).
+resources = ["calendar"]
+
+# The address of everyone an event written is to have as an attendee. Google mails them an
+# invitation when the request asks it to (`sendUpdates=all`), so a spec may want to bound them.
+datalog = '''
+attendee($a) <-
+  operation($op), ["insert_event", "update_event"].contains($op),
+  body($p, $a), $p.length() == 3, $p.get(0) == "attendees", $p.get(2) == "email";
+'''
+
+[credential]
+provider = "oauth2"
+hosts    = ["www.googleapis.com"]
+# A browser session must not ride along with the token, nor a key of the client's own choosing,
+# nor a method override: Google honours `X-HTTP-Method-Override`, which would turn a POST a
+# route allowed as an insert into whatever method the header names.
+strip    = ["cookie", "x-goog-api-key", "x-http-method-override", "x-http-method", "x-method-override"]
+
+[[credential.inject]]
+kind     = "header"
+name     = "Authorization"
+template = "Bearer {{secret}}"
+
+# Every write is JSON, whatever the client calls it: Google reads it as JSON regardless, so a
+# body labelled `text/plain` must not pass unread. A body that is not JSON is undecodable, and
+# refused.
+[[decoder]]
+media   = ["*"]
+decoder = "json"
+match   = "POST|PUT|PATCH|DELETE www.googleapis.com /{rest*}"
+
+# ---------------------------------------------------------------- the account
+
+[[route]]
+match = "GET www.googleapis.com /calendar/v3/users/me/calendarList"
+emit  = ['operation("list_calendars")']
+
+[[route]]
+match = "GET www.googleapis.com /calendar/v3/users/me/calendarList/{calendarId}"
+emit  = ['operation("list_calendars")', 'calendar($calendarId)']
+
+# The account's settings: its time zone, its locale, its default event length.
+[[route]]
+match = "GET www.googleapis.com /calendar/v3/users/me/settings"
+emit  = ['operation("read_settings")']
+
+[[route]]
+match = "GET www.googleapis.com /calendar/v3/users/me/settings/{setting}"
+emit  = ['operation("read_settings")']
+
+# ---------------------------------------------------------------- reading a calendar
+
+[[route]]
+match = "GET www.googleapis.com /calendar/v3/calendars/{calendarId}"
+emit  = ['operation("read_events")', 'calendar($calendarId)']
+
+[[route]]
+match = "GET www.googleapis.com /calendar/v3/calendars/{calendarId}/events"
+emit  = ['operation("read_events")', 'calendar($calendarId)']
+
+[[route]]
+match = "GET www.googleapis.com /calendar/v3/calendars/{calendarId}/events/{eventId}"
+emit  = ['operation("read_events")', 'calendar($calendarId)', 'event($eventId)']
+
+# The occurrences of a recurring event.
+[[route]]
+match = "GET www.googleapis.com /calendar/v3/calendars/{calendarId}/events/{eventId}/instances"
+emit  = ['operation("read_events")', 'calendar($calendarId)', 'event($eventId)']
+
+# ---------------------------------------------------------------- writing events
+
+[[route]]
+match = "POST www.googleapis.com /calendar/v3/calendars/{calendarId}/events"
+emit  = ['operation("insert_event")', 'calendar($calendarId)']
+
+# An event from a line of text (`?text=Lunch tomorrow at noon`).
+[[route]]
+match = "POST www.googleapis.com /calendar/v3/calendars/{calendarId}/events/quickAdd"
+emit  = ['operation("insert_event")', 'calendar($calendarId)']
+
+[[route]]
+match = "PUT|PATCH www.googleapis.com /calendar/v3/calendars/{calendarId}/events/{eventId}"
+emit  = ['operation("update_event")', 'calendar($calendarId)', 'event($eventId)']
+
+[[route]]
+match = "DELETE www.googleapis.com /calendar/v3/calendars/{calendarId}/events/{eventId}"
+emit  = ['operation("delete_event")', 'calendar($calendarId)', 'event($eventId)']
