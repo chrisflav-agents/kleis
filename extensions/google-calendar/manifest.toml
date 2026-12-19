@@ -1,4 +1,5 @@
-# A service manifest for Google Calendar: the Calendar API v3 on www.googleapis.com.
+# A service manifest for Google Calendar: the Calendar API v3 on www.googleapis.com, and the
+# Google Meet REST API v2 on meet.googleapis.com for the Meet spaces its events link to.
 #
 # What it covers: listing the calendars the account sees and its settings, reading a calendar
 # and its events, and inserting, changing and deleting events -- each its own operation, so a
@@ -26,10 +27,11 @@
 # settings therefore go at the top, before any header.
 
 name  = "google-calendar"
-hosts = ["www.googleapis.com"]
+hosts = ["www.googleapis.com", "meet.googleapis.com"]
 modes = ["connect"]
 
-# An event's body is small: a summary, a description, times, attendees, a conference request.
+# An event's body is small: a summary, a description, times, attendees, a conference request;
+# a space's smaller still.
 # 512 facts are some hundred attendees; a body past either limit is refused, not relayed unread.
 max_body_facts    = 512
 max_decode_prefix = 262144
@@ -47,9 +49,9 @@ attendee($a) <-
 
 [credential]
 provider = "oauth2"
-hosts    = ["www.googleapis.com"]
+hosts    = ["www.googleapis.com", "meet.googleapis.com"]
 # A browser session must not ride along with the token, nor a key of the client's own choosing,
-# nor a method override: Google honours `X-HTTP-Method-Override`, which would turn a POST a
+# nor a method override, on either host: Google honours `X-HTTP-Method-Override`, which would turn a POST a
 # route allowed as an insert into whatever method the header names.
 strip    = ["cookie", "x-goog-api-key", "x-http-method-override", "x-http-method", "x-method-override"]
 
@@ -65,6 +67,11 @@ template = "Bearer {{secret}}"
 media   = ["*"]
 decoder = "json"
 match   = "POST|PUT|PATCH|DELETE www.googleapis.com /{rest*}"
+
+[[decoder]]
+media   = ["*"]
+decoder = "json"
+match   = "POST|PUT|PATCH|DELETE meet.googleapis.com /{rest*}"
 
 # ---------------------------------------------------------------- the account
 
@@ -122,3 +129,21 @@ emit  = ['operation("update_event")', 'calendar($calendarId)', 'event($eventId)'
 [[route]]
 match = "DELETE www.googleapis.com /calendar/v3/calendars/{calendarId}/events/{eventId}"
 emit  = ['operation("delete_event")', 'calendar($calendarId)', 'event($eventId)']
+
+# ---------------------------------------------------------------- Meet spaces
+
+# A new space; its body may already carry a `config`. Its id is in the answer, not the request.
+[[route]]
+match = "POST meet.googleapis.com /v2/spaces"
+emit  = ['operation("create_space")']
+
+[[route]]
+match = "GET meet.googleapis.com /v2/spaces/{space}"
+emit  = ['operation("read_space")', 'space($space)']
+
+# The space's `config` (`accessType`, `entryPointAccess`,
+# `artifactConfig.smartNotesConfig.autoSmartNotesGeneration`, `artifactConfig.recordingConfig`,
+# `artifactConfig.transcriptionConfig`), the fields changed named by `?updateMask=`.
+[[route]]
+match = "PATCH meet.googleapis.com /v2/spaces/{space}"
+emit  = ['operation("update_space")', 'space($space)']
