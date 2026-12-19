@@ -129,6 +129,26 @@ script.
 A button runs `navigator.credentials.get` with the challenge of §4 for that action, the
 enrolled keys as `allowCredentials`, and posts the assertion to `POST /.kleis/approve/<id>`.
 
+**Going back.**  Something that lists held requests for the approver — an inbox — may link to
+`/.kleis/approve/<id>?return=<url>`, the URL percent-encoded.  The page takes the URL only if
+its origin is listed in `approvals.return_origins` (§9), compared exactly: `https` written
+`https://`, no userinfo, a host name or address and a port (`:443` the same as none), and no
+space, control character, backslash or non-ASCII character anywhere.  Anything else —
+another origin, `http`, `javascript:`, `//host`, a relative path — is ignored, and so is every
+URL when the list is empty, as it is by default: the page never sends a browser somewhere a
+link's author chose (`Kleis.ReturnUrl`).
+
+A page with an accepted URL carries a *Back to <host>* link to it, the fragment of the URL
+dropped.  For a request already decided, withdrawn or expired, the link carries the outcome as
+a fragment: `<url>#approval=<id>:<status>`, the status as in §5 (`executed`, `failed`,
+`denied`, `withdrawn`, `expired`).  The script posts the tap to the page's own path and query,
+so the `return` parameter travels with the post, and the post's handler reads and checks it
+again from its own target — never from the body.  An answer that says where the record stands
+(200, or 409 for one decided meanwhile) then names `return_to`, the URL with the outcome; the
+script shows the result, points the link there, and after a tap that decided goes there on its
+own a moment later.  Enrolment is not part of this: its link comes from the operator's
+`kleis approver enrol`, not from an inbox.
+
 WebAuthn runs only in a secure context and binds every assertion to the page's origin, so the
 page must be reached at the origin kleis is configured with — `approvals.origin`, e.g.
 `https://kleis.example.org` behind a reverse proxy that terminates TLS and forwards
@@ -311,6 +331,7 @@ retention  = "7d"                         # how long a decided or expired record
 require_user_verification = false         # true: a PIN or fingerprint as well as a touch
 allow_synced_keys = false
 notify   = ["/usr/local/bin/kleis-notify-zulip"]
+return_origins = ["https://inbox.example.org"]  # where the page may send the approver back (§3)
 ```
 
 ## 10. What is not done

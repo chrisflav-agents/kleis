@@ -155,6 +155,69 @@ private def approvalIdOf (response : String) : Option String :=
   (response.splitOn "\r\n").findSome? fun l =>
     if l.startsWith "x-kleis-approval: " then some (l.drop 18).toString else none
 
+/-- Post to the approver's side, as the page's script does, and read the answer. -/
+private def postToPage (c : Proxy.Context) (target : String) (body : Json) : IO String := do
+  let bytes := Bytes.ofString (Json.render body)
+  let out ← IO.mkRef ByteArray.empty
+  Proxy.handleApprovalUi c (Net.Stream.ofBuffers (← IO.mkRef ByteArray.empty) out)
+    { method := "POST", target, version := "HTTP/1.1"
+      headers := #[("content-type", "application/json")], framing := .length bytes.size }
+    bytes "127.0.0.1"
+  return Kleis.Bytes.toStringLossy (← out.get)
+
+/-- Going back to where the approver came from: which return URLs are taken, and the page's
+link back. -/
+def approvalReturnTests (plain : Approval.Held) : IO Unit := do
+  group "approvals: going back to where the approver came from"
+  let inbox := ["https://inbox.example.org"]
+  checkEq "an allowed origin is accepted, its fragment dropped"
+    (ReturnUrl.accept? inbox "https://inbox.example.org/items?view=all#top")
+    (some "https://inbox.example.org/items?view=all")
+  checkEq "the scheme and host compare without regard to case, and :443 is the default port"
+    (ReturnUrl.accept? inbox "HTTPS://Inbox.Example.org:443/a") (some "https://inbox.example.org/a")
+  checkEq "a bare origin is accepted" (ReturnUrl.accept? inbox "https://inbox.example.org")
+    (some "https://inbox.example.org")
+  for bad in ["https://evil.example.org/", "http://inbox.example.org/", "//evil.example.org/x",
+      "/local/path", "javascript:alert(1)", "JavaScript://inbox.example.org/%0aalert(1)",
+      "https://inbox.example.org@evil.example.org/", "https://user@inbox.example.org/",
+      "https://inbox.example.org.evil.example.org/", "https://inbox.example.org:8443/",
+      "https:/inbox.example.org/", "https:\\\\inbox.example.org/", "https://inbox.example.org\\@evil.org/",
+      " https://inbox.example.org/", "https://inbox.example.org/a b", "https://inbox.example.org/\n",
+      "https://inbox.example.org%2eevil.org/", "https://", "", "data:text/html,x"] do
+    check s!"`{bad}` is ignored" (ReturnUrl.accept? inbox bad).isNone
+  checkEq "the return URL is read from the target's query"
+    (ReturnUrl.ofTarget? inbox "/.kleis/approve/ab?return=https%3A%2F%2Finbox.example.org%2Fq%3Fx%3D1")
+    (some "https://inbox.example.org/q?x=1")
+  check "and ignored when no origin is configured"
+    (ReturnUrl.ofTarget? [] "/.kleis/approve/ab?return=https%3A%2F%2Finbox.example.org%2F").isNone
+  check "or when given twice"
+    (ReturnUrl.ofTarget? inbox "/.kleis/approve/ab?return=https://inbox.example.org/&return=https://inbox.example.org/").isNone
+  checkEq "the outcome is written as a fragment"
+    (ReturnUrl.withOutcome "https://inbox.example.org/q" "ab12" "denied")
+    "https://inbox.example.org/q#approval=ab12:denied"
+  match Config.ofToml "[approvals]\nreturn_origins = [\"https://Inbox.Example.org/\", \"https://b.example.org:8443\"]\n" with
+  | .ok c =>
+    checkEq "return origins are read, normalized" c.approvals.returnOrigins
+      ["https://inbox.example.org", "https://b.example.org:8443"]
+  | .error e => check "return origins are read" false e
+  checkEq "and there are none by default" (default : Config).approvals.returnOrigins []
+  for bad in ["http://inbox.example.org", "https://inbox.example.org/path", "inbox.example.org",
+      "https://u@inbox.example.org", "*"] do
+    check s!"a return origin `{bad}` is refused"
+      (Config.ofToml s!"[approvals]\nreturn_origins = [\"{bad}\"]\n").toOption.isNone
+  let pendingPage := Proxy.approvalPageHtml (default : Config) plain [] "n"
+    (returnTo := some "https://inbox.example.org/q?a=1&b=\"2\"")
+  check "the page links back, escaped"
+    ((pendingPage.splitOn "href=\"https://inbox.example.org/q?a=1&amp;b=&quot;2&quot;\">Back to inbox.example.org").length > 1)
+  check "and without a return URL it has no such link"
+    (((Proxy.approvalPageHtml (default : Config) plain [] "n").splitOn "id=\"back\"").length == 1)
+  let decidedPage := Proxy.approvalPageHtml (default : Config) { plain with id := "ab12", status := .denied } []
+    "n" (returnTo := some "https://inbox.example.org/q")
+  check "a decided request links back with its outcome"
+    ((decidedPage.splitOn "href=\"https://inbox.example.org/q#approval=ab12:denied\"").length > 1)
+  check "an unknown approval links back too"
+    (((Proxy.notFoundPage "n" (some "https://inbox.example.org/")).splitOn "Back to inbox.example.org").length > 1)
+
 def approvalTests : IO Unit := do
   group "approvals: the `approve` effect"
   let (src, idx) := Policy.markApprovals
@@ -357,6 +420,8 @@ spec plain
   check "a plain request carries no warning"
     (((Proxy.approvalPageHtml (default : Config) plain [] "n").splitOn "class=\"warn\"").length == 1)
 
+  approvalReturnTests plain
+
   group "approvals: held, approved, sent exactly once"
   let (port, seen, originTask) ← startOrigin
   try
@@ -475,11 +540,31 @@ spec plain
       | .obj fs => .obj (("action", .str "approve") :: fs) | j => j) "127.0.0.1"
     checkEq "a tap over request A does not approve request B" sw 403
     checkEq "B is still pending" ((← Approval.load? idB).map (·.status.name)) (some "pending")
+    -- Denied on the page, opened from an inbox that asked to be returned to.
+    let returning : Proxy.Context := { ctx with config := { ctx.config with
+      approvals := { ctx.config.approvals with returnOrigins := ["https://inbox.example.org"] } } }
+    let post := postToPage
     let deny ← key.assert (Approval.challenge idB .deny (Approval.digest hb.request)) originUrl "localhost"
-    let (sd, ad) ← Proxy.decide ctx idB (match deny with
-      | .obj fs => .obj (("action", .str "deny") :: fs) | j => j) "127.0.0.1"
-    checkEq "a denial is accepted" sd 200
-    checkEq "and B is denied" (ad.str? "status") (some "denied")
+    let ad ← post returning
+      s!"/.kleis/approve/{idB}?return=https%3A%2F%2Finbox.example.org%2Finbox%3Fx%3D1"
+      (match deny with | .obj fs => .obj (("action", .str "deny") :: fs) | j => j)
+    check "a denial is accepted" (ad.startsWith "HTTP/1.1 200")
+    checkEq "and B is denied" ((← Approval.load? idB).map (·.status.name)) (some "denied")
+    check "the answer names where to go back to, with the outcome"
+      ((ad.splitOn s!"\"return_to\": \"https://inbox.example.org/inbox?x=1#approval={idB}:denied\"").length > 1)
+    let tapBack ← key.assert (Approval.challenge idB .deny (Approval.digest hb.request)) originUrl "localhost"
+    let tapJson := match tapBack with | .obj fs => .obj (("action", .str "deny") :: fs) | j => j
+    let again ← post returning s!"/.kleis/approve/{idB}?return=https%3A%2F%2Finbox.example.org%2F" tapJson
+    check "an already decided request is refused, and still names the way back"
+      (again.startsWith "HTTP/1.1 409" &&
+        (again.splitOn s!"\"return_to\": \"https://inbox.example.org/#approval={idB}:denied\"").length > 1)
+    let evil ← post returning s!"/.kleis/approve/{idB}?return=https%3A%2F%2Fevil.example.org%2F" tapJson
+    check "a return URL off the list is ignored" ((evil.splitOn "return_to").length == 1)
+    let unlisted ← post ctx s!"/.kleis/approve/{idB}?return=https%3A%2F%2Finbox.example.org%2F" tapJson
+    check "and every one is, with no origins configured" ((unlisted.splitOn "return_to").length == 1)
+    let fromBody ← post returning s!"/.kleis/approve/{idB}"
+      (match tapJson with | .obj fs => .obj (("return", .str "https://inbox.example.org/") :: fs) | j => j)
+    check "a return URL in the post's body is not taken" ((fromBody.splitOn "return_to").length == 1)
     let late ← key.assert (Approval.challenge idB .approve (Approval.digest hb.request)) originUrl "localhost"
     let (sl, _) ← Proxy.decide ctx idB (match late with
       | .obj fs => .obj (("action", .str "approve") :: fs) | j => j) "127.0.0.1"

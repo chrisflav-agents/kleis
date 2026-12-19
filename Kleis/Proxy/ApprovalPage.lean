@@ -1,5 +1,6 @@
 import Kleis.Config
 import Kleis.Approval.Held
+import Kleis.Util.ReturnUrl
 import LeanBiscuit.Util.Time
 
 /-!
@@ -14,6 +15,10 @@ subject, a header a bearer chose — because what is shown is what the approver 
 a request able to rewrite the page around it could show one thing and be another.  The data the
 script needs (the id, the challenges, the registered keys) is hexadecimal or base64url and is
 put in a JSON block the script reads, never into the script itself.
+
+A page opened with an accepted `return` URL (`Kleis.ReturnUrl`) carries a "Back to …" link to
+it; once a tap is decided, the answer to the post names the URL with the outcome, and the script
+goes there.
 -/
 
 namespace Kleis
@@ -73,10 +78,14 @@ def htmlPage (nonce title body script : String) : String :=
     {if script.isEmpty then "" else s!"<script nonce=\"{nonce}\">{scriptHelpers}{script}</script>"}\n\
     </body></html>\n"
 
+/-- The "Back to …" link, to an accepted return URL. -/
+def backLink (url : String) : String :=
+  s!"<p><a id=\"back\" href=\"{htmlEscape url}\">Back to {htmlEscape (ReturnUrl.label url)}</a></p>"
+
 /-- What an unknown approval id gets. -/
-def notFoundPage (nonce : String) : String :=
-  htmlPage nonce "kleis: no such approval" "<h1>No such approval</h1><p>The link is wrong, \
-    or the approval was never made.</p>" ""
+def notFoundPage (nonce : String) (returnTo : Option String := none) : String :=
+  htmlPage nonce "kleis: no such approval" (s!"<h1>No such approval</h1><p>The link is wrong, \
+    or the approval was never made.</p>" ++ (returnTo.map backLink).getD "") ""
 
 /-- The script of the approval page. -/
 def approvalScript : String := "
@@ -91,17 +100,23 @@ async function act(action) {
       allowCredentials: d.keys.map(k => ({ type: 'public-key', id: b64u(k) })) } });
     const r = cred.response;
     say('Checking…');
-    const res = await fetch(location.pathname, { method: 'POST',
+    const res = await fetch(location.pathname + location.search, { method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ action, credential_id: enc(cred.rawId),
         client_data: enc(r.clientDataJSON), authenticator_data: enc(r.authenticatorData),
         signature: enc(r.signature), user_handle: r.userHandle ? enc(r.userHandle) : null }) });
     const j = await res.json();
-    if (!res.ok) { say('Refused: ' + j.error); for (const b of document.querySelectorAll('button')) b.disabled = false; return; }
+    if (j.return_to && !j.return_to.startsWith('https://')) delete j.return_to;
+    const back = document.getElementById('back');
+    if (j.return_to && back) back.href = j.return_to;
+    if (!res.ok) { say('Refused: ' + j.error); if (j.status && j.status !== 'pending') return; for (const b of document.querySelectorAll('button')) b.disabled = false; return; }
     let text = 'Done: the request is ' + j.status + '.';
     if (j.result && j.result.status) text += ' The origin answered ' + j.result.status + '.';
     if (j.result && j.result.error) text += ' ' + j.result.error;
-    say(text);
+    if (j.return_to) {
+      say(text + ' Going back…');
+      setTimeout(() => location.assign(j.return_to), 1500);
+    } else say(text);
   } catch (e) {
     say('Not done: ' + e);
     for (const b of document.querySelectorAll('button')) b.disabled = false;
@@ -127,7 +142,7 @@ def summaryRow (l : Approval.Line) : String :=
 
 /-- The page an approver opens for a held request. -/
 def approvalPageHtml (config : Config) (h : Approval.Held) (approvers : List Approval.Approver)
-    (nonce : String) : String :=
+    (nonce : String) (returnTo : Option String := none) : String :=
   let lines := h.summary
   let summary := String.join (lines.map summaryRow)
   let warnings :=
@@ -173,10 +188,14 @@ def approvalPageHtml (config : Config) (h : Approval.Held) (approvers : List App
       computed from these bytes; a tap here approves nothing else.</p>\
       <button id=\"approve\">Approve with security key</button>\
       <button id=\"deny\">Deny with security key</button><div id=\"status\"></div>"
+  -- Back with the outcome once there is one; back as it stands while it is pending.
+  let back := match returnTo with
+    | some url => backLink (if pending then url else ReturnUrl.withOutcome url h.id h.status.name)
+    | none => ""
   let body := s!"<h1>Approve this request?</h1>\n\
     <p>An agent's request was held by the grant <strong>{htmlEscape h.grant}</strong> until a person \
     approves it. It has not been sent.</p>\n\
-    {String.join warnings}<table>{summary}</table>\n{actions}\n<h2>Details</h2>\n<table class=\"meta\">{details}</table>\n\
+    {String.join warnings}<table>{summary}</table>\n{actions}\n{back}\n<h2>Details</h2>\n<table class=\"meta\">{details}</table>\n\
     <script type=\"application/json\" id=\"data\">{scriptJson data}</script>"
   htmlPage nonce s!"kleis: approve {h.request.method} {h.request.authority}{h.request.path}?" body
     (if pending && !approvers.isEmpty then approvalScript else "")

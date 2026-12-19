@@ -205,7 +205,8 @@ request is — for mail its recipients, subject, text and attachments — and ta
 security key. The WebAuthn challenge is the hash of the exact stored request, so the tap
 approves those bytes and nothing else; kleisd verifies it against the enrolled keys, decides the
 request again as the token stands now, sends it once, and keeps the answer for the bearer to
-poll at `GET /.kleis/v1/approvals/<id>`.
+poll at `GET /.kleis/v1/approvals/<id>`. A page opened with `?return=<url>` on an origin listed in
+`approvals.return_origins` goes back there once the tap is decided.
 
 ```sh
 kleis approver enrol --name christian-yubikey   # prints a one-time enrolment link

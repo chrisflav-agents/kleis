@@ -1,4 +1,5 @@
 import Kleis.Util.Toml
+import Kleis.Util.ReturnUrl
 import Kleis.Dirs
 import Kleis.Store
 import Kleis.Policy.Grant
@@ -124,6 +125,11 @@ refused, not held: an agent cannot bury an approver, nor fill the disk, with hel
   the link to the approval page among it — for something that tells the approver: a Zulip
   message, a push notification.  Empty for none; the daemon logs a line either way. -/
   notify : List String := []
+  /-- The origins the approval page may send the approver back to after a decision, each a bare
+  `https` origin (`https://inbox.example.org`): a page opened with `?return=<url>` on one of
+  them links back there, and goes back on its own once the tap is decided.  Empty: the page
+  never sends the approver anywhere (`Kleis.ReturnUrl`). -/
+  returnOrigins : List String := []
   deriving Repr, Inhabited
 
 /-- Everything the daemon reads at startup. -/
@@ -265,7 +271,12 @@ def Config.ofToml (source : String) : Except String Config := do
     retention := ← duration "retention" (7 * 86400)
     requireUserVerification := (a.bool? "require_user_verification").getD false
     allowSyncedKeys := (a.bool? "allow_synced_keys").getD false
-    notify := (a.arr? "notify").filterMap Json.asString? }
+    notify := (a.arr? "notify").filterMap Json.asString?
+    returnOrigins := ← ((a.arr? "return_origins").filterMap Json.asString?).mapM fun o =>
+      match ReturnUrl.origin? o with
+      | some n => pure n
+      | none => throw s!"`approvals.return_origins`: `{o}` is not an https origin such as \
+          `https://inbox.example.org` (no path, no user, no fragment)" }
   if approvals.ttl == 0 then throw "`approvals.ttl` must be positive"
   if approvals.maxPending == 0 then throw "`approvals.max_pending` must be positive"
   pure {
