@@ -16,6 +16,7 @@ the bearer, with its token
 the approver, in a browser, with a security key
   GET    /.kleis/approve/<id>          the page: what the request is, and two buttons
   POST   /.kleis/approve/<id>          a WebAuthn assertion: approve or deny
+                                       (either with `?return=<url>`: where to go back to)
 
 the operator, once per key
   GET    /.kleis/enrol                 the registration page (the code is in the fragment)
@@ -432,6 +433,16 @@ def enrol (ctx : Context) (body : Json) (clientIp : String) : IO (Nat × Json) :
                                     ("key", .str approver.idHex)]) }
         return (200, .obj [("enrolled", .str name), ("key", .str approver.idHex)])
 
+/-- The answer to a post, naming where to go back to — the return URL with the outcome — when
+the page was opened with an accepted one and the answer says where the record stands.  The URL
+is taken again from the post's own target and checked again (`ReturnUrl.ofTarget?`), never from
+its body. -/
+def withReturn (returnTo : Option String) (id : String) (answer : Json) : Json :=
+  match returnTo, answer, answer.str? "status" with
+  | some url, .obj fields, some status =>
+    .obj (fields ++ [("return_to", .str (ReturnUrl.withOutcome url id status))])
+  | _, _, _ => answer
+
 /-- Is this request for the approver's side? -/
 def isApprovalUiTarget (target : String) : Bool :=
   let path := Str.pathOnly target
@@ -456,19 +467,20 @@ def handleApprovalUi (ctx : Context) (client : Net.Stream) (wire : Http.Request)
     | _ => pageJson client 405 (.obj [("error", .str "GET or POST")])
   else
     let id := Str.stripPrefix path "/.kleis/approve/"
+    let returnTo := ReturnUrl.ofTarget? ctx.config.approvals.returnOrigins wire.target
     match wire.method with
     | "GET" =>
       match ← current ctx id with
-      | none => page 404 (notFoundPage nonce)
+      | none => page 404 (notFoundPage nonce returnTo)
       | some h =>
         let approvers ← Approval.loadApprovers
-        page 200 (approvalPageHtml ctx.config h approvers nonce)
+        page 200 (approvalPageHtml ctx.config h approvers nonce returnTo)
     | "POST" =>
       match ← readJsonBody client wire rest with
       | .error e => pageJson client 400 (.obj [("error", .str e)])
       | .ok body =>
         let (status, answer) ← decide ctx id body clientIp
-        pageJson client status answer
+        pageJson client status (withReturn returnTo id answer)
     | _ => pageJson client 405 (.obj [("error", .str "GET or POST")])
 
 end Proxy
