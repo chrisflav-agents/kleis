@@ -51,6 +51,26 @@ does not read it: whom an event invites is bounded by its `attendee` facts, whic
 `sendUpdates` a request carries. A delete has no body, so a cancellation goes to the attendees the
 event already has — which a spec bounding `attendee` let in when they were written.
 
+An update replaces or patches the attendee list, and its `attendee` facts are the attendees the
+event is to have, not the ones it loses: an `update_event` that drops attendees, with
+`sendUpdates=all`, has Google mail each person removed a cancellation, whatever a spec says of
+`attendee`.
+
+Nor does `attendee` bound who else an event reaches. `guestsCanInviteOthers`, on unless the event
+says otherwise, lets every invitee add guests of their own and forward the invitation, through
+Google rather than kleis. An agent whose invitations are meant to stay within a set of addresses
+should write `"guestsCanInviteOthers": false` in every event it inserts or updates; kleis does not
+require it.
+
+## Request bodies
+
+A write's body is read as JSON, and only when it is labelled `application/json` (parameters such
+as `; charset=utf-8` aside): a body labelled anything else, or nothing, is refused, since Google
+reads some labels differently — `application/json+protobuf` is a JSON array read by field number.
+A request without a body, a delete or a quick add, needs no label. The client's own
+`X-Goog-Api-Key` and `X-Goog-User-Project` (the project Google bills and checks quota against)
+are stripped, as are the method overrides Google honours.
+
 ## Google Meet links
 
 A Meet link is asked for in the event itself, with `conferenceDataVersion=1` in the query:
@@ -173,6 +193,18 @@ Workspace organisation) for one that lasts. The narrower scopes are a second bou
 spec's: an access token granted only them can not touch calendars themselves, or mail, wherever
 it is spent.
 
+## Several accounts
+
+The manifest's `resources` are `["calendar"]`: a grant's `[[credential_route]]` can send the
+requests about one calendar on one account's credential and those about another on another's
+(`resources = ["team@group.calendar.google.com"]`). A Meet request names no calendar — a space is
+not in one — so it has no `calendar` fact, and no such route can say which account it goes out
+on: it takes the grant's own `credential` (or one its datalog derives with
+`use_credential(…)`), the same for every Meet request whatever calendar its event is to go in. A
+grant that routes among several accounts by calendar therefore creates, reads and configures Meet
+spaces on that one account only, and a space created for an event in another account's calendar
+belongs to the wrong account (which may then be unable to configure it).
+
 ## A spec
 
 A secretary: its own Google account, with which Christian shared his calendar ("Make changes to
@@ -230,5 +262,6 @@ operation and facts each route gives, that every other Google API and the calend
 endpoints are matched by nothing, and decides the second spec above against requests in and outside
 its calendar; `googleMeetTests` the Meet routes and what stays unrouted on that host, the secretary
 spec above (a calendar by its owner's address, invitations with every `sendUpdates`, Meet spaces),
-that a spec for events reaches no space and one for a space no event, and that the method
-override and the client's own credentials are stripped on both hosts.
+that a spec for events reaches no space and one for a space no event, that a body not labelled
+`application/json` is refused, and that the method override, the client's own credentials and
+its own project are stripped on both hosts.

@@ -483,6 +483,16 @@ private def googleCalendarTests : IO Unit := do
   checkEq "and reads no files" (send "GET" "/drive/v3/files") none
   checkEq "a body that is not JSON is refused, not passed unread"
     (spentOn (choose reg tok "POST" g s!"{cal}/events" "summary=x" (some "text/plain"))) none
+  checkEq "nor is JSON labelled as something else"
+    (spentOn (choose reg tok "POST" g s!"{cal}/events" meet (some "text/plain"))) none
+  checkEq "nor a JSON array read by field number (`application/json+protobuf`)"
+    (spentOn (choose reg tok "POST" g s!"{cal}/events" "[null, \"Sync\"]"
+      (some "application/json+protobuf"))) none
+  checkEq "nor a body without a label"
+    (spentOn (choose reg tok "PATCH" g s!"{cal}/events/e1" meet)) none
+  checkEq "a label's parameters are not part of it"
+    (spentOn (choose reg tok "POST" g s!"{cal}/events" meet
+      (some "Application/JSON; charset=UTF-8"))) acct
 
   group "a Google calendar narrowed to reading"
   let narrowed ← match Narrow.compile reg ["google-calendar: only read"] with
@@ -611,6 +621,10 @@ private def googleMeetTests : IO Unit := do
     (send "PATCH" mh "/v2/spaces/jQCFfuBOdN5z?updateMask=config.artifactConfig.smartNotesConfig" smartNotes) acct
   checkEq "a space's body that is not JSON is refused, not passed unread"
     (spentOn (choose reg tok "POST" mh "/v2/spaces" "config=x" (some "text/plain"))) none
+  checkEq "nor one labelled `application/json+protobuf`"
+    (spentOn (choose reg tok "POST" mh "/v2/spaces" "[[1]]" (some "application/json+protobuf"))) none
+  checkEq "nor JSON labelled as something else"
+    (spentOn (choose reg tok "POST" mh "/v2/spaces" smartNotes (some "text/plain"))) none
   checkEq "ends no conference" (send "POST" mh "/v2/spaces/jQCFfuBOdN5z:endActiveConference" "{}") none
   checkEq "deletes no space" (send "DELETE" mh "/v2/spaces/jQCFfuBOdN5z") none
   checkEq "reads no conference records" (send "GET" mh "/v2/conferenceRecords") none
@@ -649,7 +663,7 @@ spec meet-only
   group "a Google request's method override does not reach Google"
   let overriding := #[("x-http-method-override", "DELETE"), ("x-http-method", "DELETE"),
     ("x-method-override", "DELETE"), ("cookie", "SID=x"), ("x-goog-api-key", "k"),
-    ("authorization", "Bearer mine")]
+    ("x-goog-user-project", "someone-elses-project"), ("authorization", "Bearer mine")]
   for (host, m, path, body) in [(mh, "PATCH", "/v2/spaces/jQCFfuBOdN5z?updateMask=config", smartNotes),
       (mh, "POST", "/v2/spaces", smartNotes), (g, "POST", s!"{cal}/events?sendUpdates=all", ours)] do
     match choose reg tok m host path body json [] overriding with
@@ -660,7 +674,7 @@ spec meet-only
         | .error e => check s!"{m} {host}: the credential binds" false e.toString
         | .ok out =>
           for h in ["x-http-method-override", "x-http-method", "x-method-override", "cookie",
-              "x-goog-api-key"] do
+              "x-goog-api-key", "x-goog-user-project"] do
             check s!"{m} {host}: {h} is stripped" (!Http.Headers.contains out.headers h)
           checkEq s!"{m} {host}: the account's token replaces the client's"
             (Http.Headers.findAll out.headers "authorization") #["Bearer access-token"]

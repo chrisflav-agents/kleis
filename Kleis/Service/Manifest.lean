@@ -88,7 +88,11 @@ so a narrow one is written above a broad one.
 what a route the policy reads the body of needs: a decoder chosen by media type
 is chosen by the client, and a client that labels a JSON body `text/plain` would
 otherwise send it past every check written over the decoded body — when the
-origin parses it as JSON regardless. -/
+origin parses it as JSON regardless.
+
+`decoder = "refuse"` is the other side of that: below a binding of the media type
+a manifest means to read, `media = ["*"]` bound to it refuses every body labelled
+otherwise, for an origin that reads another label differently. -/
 structure DecoderBinding where
   /-- The media types this covers. -/
   media : List String
