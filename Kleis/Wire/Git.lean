@@ -82,8 +82,10 @@ private def payloads (pkts : List Pkt) : List String :=
 a repository may use either and the length is whatever the client sent. -/
 private def isZeroOid (s : String) : Bool := !s.isEmpty && s.toList.all (· == '0')
 
-/-- Split a first line into its content and the capability list that follows a
-NUL byte.  Only the first line of a request carries capabilities. -/
+/-- Split a line into its content and the capability list that follows a NUL
+byte.  Clients send capabilities on the first line, but git's receive-pack
+(`read_head_info`) reads a capability list after a NUL on *every* command line:
+a NUL left in place would put a ref git updates under a name no policy matches. -/
 private def splitCaps (s : String) : String × List String :=
   match Str.splitOnce? s (String.ofList [Char.ofNat 0]) with
   | some (content, caps) =>
@@ -116,8 +118,13 @@ def gitReceivePackDecoder : PureDecoder where
       if lines.isEmpty then (if complete then .opaque else .need (buf.size + 512))
       else if !sawFlush && !complete then .need (buf.size + 512)
       else
-        let (first, caps) := splitCaps (lines.headD "")
-        let all := first :: lines.tail
+        -- Every command line loses what follows its NUL, as git's receive-pack
+        -- reads it; the capabilities are those of all lines, in order and not
+        -- deduplicated (a quadratic dedupe over a 2 MiB prefix would be a way to
+        -- stall the proxy, and nothing reads them as a set).
+        let split := lines.map splitCaps
+        let all := split.map (·.1)
+        let caps := split.flatMap (·.2)
         -- A push certificate wraps the updates in a signed block; its lines are
         -- headers and a signature, not updates, and are reported as such.
         let signed := all.any fun l => l.startsWith "-----BEGIN PGP" || l == "push-cert"

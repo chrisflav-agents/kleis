@@ -81,6 +81,17 @@ def wireTests : IO Unit := do
     check "and is a small prefix" (consumed < 300) s!"consumed {consumed}"
   | _ => check "a push decodes" false
 
+  -- git's receive-pack reads a capability list after a NUL on any command line,
+  -- so a ref named with one on the second line is still refs/heads/main to git.
+  let smuggled := pkt s!"{oidA} {oidB} refs/heads/dev/x\n"
+    ++ pkt s!"{oidA} {oidB} refs/heads/main\x00report-status\n" ++ "0000PACK"
+  match Wire.gitReceivePackDecoder.step (Bytes.ofString smuggled) false with
+  | .done v _ => do
+    checkEq "a later line's NUL ends its ref" (str? v ["updates", "1", "ref"])
+      (some "refs/heads/main")
+    checkEq "and its capabilities are read" (str? v ["capabilities", "0"]) (some "report-status")
+  | _ => check "a push with capabilities on a later line decodes" false
+
   let create := pkt s!"{zero} {oidB} refs/heads/new\n" ++ "0000PACK"
   match Wire.gitReceivePackDecoder.step (Bytes.ofString create) false with
   | .done v _ => checkEq "a zero old id is a create" (bool? v ["updates", "0", "create"]) (some true)
