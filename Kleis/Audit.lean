@@ -96,18 +96,17 @@ and this record's body. -/
 def auditLink (previous : String) (body : String) : String :=
   Bytes.toHex (Sha256.hash (Bytes.ofString (previous ++ "\n" ++ body)))
 
-/-- The last link in the log, or the genesis value for an empty one. -/
+/-- The last link in the log, or the genesis value for an empty one.
+
+Streamed, not read whole: the log only grows, and a daemon that took hundreds of megabytes
+into memory for one line of it would hold on to that memory for as long as it runs. -/
 def auditTip : IO String := do
-  match ← Store.read? (← Dirs.auditLog) with
+  match ← Store.lastLine? (← Dirs.auditLog) with
   | none => return auditGenesis
-  | some text =>
-    let lines := (text.splitOn "\n").filter (!·.trimAscii.toString.isEmpty)
-    match lines.getLast? with
-    | none => return auditGenesis
-    | some last =>
-      match Json.parse last with
-      | .ok j => return (j.str? "link").getD auditGenesis
-      | .error _ => return auditGenesis
+  | some last =>
+    match Json.parse last with
+    | .ok j => return (j.str? "link").getD auditGenesis
+    | .error _ => return auditGenesis
 
 /-- The log a daemon appends to.
 

@@ -38,6 +38,7 @@ def main : IO UInt32 := do
   say ""
   utilTests
   providerTests
+  auditTests
   cryptoTests
   httpTests
   wireTests

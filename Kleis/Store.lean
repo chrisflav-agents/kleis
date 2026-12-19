@@ -82,6 +82,35 @@ def read? (p : System.FilePath) : IO (Option String) := do
 def readBin? (p : System.FilePath) : IO (Option Bytes) := do
   if ← p.pathExists then pure (some (← IO.FS.readBinFile p)) else pure none
 
+/-- The last line of a file that is not blank, or `none` if it has none or does not exist.
+
+The file is read in chunks of `chunk` bytes, and only the line being read and the last one
+that was not blank are kept, so the memory this takes does not grow with the file.  A final
+line without its newline counts. -/
+def lastLine? (p : System.FilePath) (chunk : USize := 1048576) : IO (Option String) := do
+  if !(← p.pathExists) then return none
+  let blank (b : ByteArray) : Bool :=
+    (b.findIdx? fun c => !(c == 32 || (9 ≤ c && c ≤ 13))).isNone
+  let h ← IO.FS.Handle.mk p .read
+  let mut last := ByteArray.empty
+  let mut line := ByteArray.empty
+  repeat
+    let bytes ← h.read chunk
+    if bytes.isEmpty then break
+    let mut start := 0
+    for i in [0:bytes.size] do
+      if bytes.get! i == 10 then
+        line := bytes.copySlice start line line.size (i - start)
+        if !blank line then last := line
+        line := ByteArray.empty
+        start := i + 1
+    line := bytes.copySlice start line line.size (bytes.size - start)
+  if !blank line then last := line
+  if last.isEmpty then return none
+  match String.fromUTF8? last with
+  | some text => return some text
+  | none => throw <| IO.userError s!"{p}: the last line is not UTF-8"
+
 /-- Append a line, creating the file if need be. -/
 def appendLine (p : System.FilePath) (line : String) : IO Unit := do
   if let some parent := p.parent then mkdir parent
