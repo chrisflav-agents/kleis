@@ -290,3 +290,13 @@ emit  = ['operation("create_repository")', 'organization($org)',
 # Once GitHub has created it, the token that asked may be let at it: grants
 # read `created_repository` to allow pushing to what a bearer made.
 on_success = ['created_repository($org, $name)']
+
+# And on the account the credential belongs to. The path names no owner, so there is no
+# `organization` or `new_repository` fact, and nothing `created_repository` could remember: a
+# grant that creates only in a named organisation (orchestra's) never admits this, and a
+# narrowing to some repositories refuses it as it refuses any request that names none.
+[[route]]
+match = "POST api.github.com /user/repos"
+capture = { name = "body:name", private = "body:private" }
+emit  = ['operation("create_repository")', 'user_repository($name)',
+         'repository_private($private)']

@@ -305,6 +305,20 @@ def orchestraTests : IO Unit := do
   checkEq "not with a name GitHub would change"
     (api "POST" "/orgs/bot/repos" "{\"name\":\"new thing\"}" (t := creator)) none
   checkEq "not without the tool" (api "POST" "/orgs/bot/repos" "{\"name\":\"new-thing\"}") none
+  checkEq "nor on the credential's own account, which names no organisation"
+    (api "POST" "/user/repos" "{\"name\":\"new-thing\"}" (t := creator)) none
+  let userCreate := manifest.contribute
+    { method := "POST", scheme := "https", host := "api.github.com", port := 443
+      path := "/user/repos", segments := #["user", "repos"], query := #[]
+      headers := #[], bodyPrefix := ByteArray.empty, bodyComplete := true, bodySize := none }
+    (some (Json.obj [("name", .str "new-thing"), ("private", .bool true)]).toValue)
+  let userFacts := userCreate.map (·.predicate.name)
+  check "a creation on the account is routed, with its name"
+    (userCreate.any (fun f => f.predicate.name == "operation"
+        && f.predicate.terms matches [.str "create_repository"])
+      && userCreate.any (fun f => f.predicate.name == "user_repository"
+        && f.predicate.terms matches [.str "new-thing"]))
+  check "and names no owner" (!userFacts.contains "organization" && !userFacts.contains "new_repository")
   checkEq "and before it exists, it cannot be pushed to"
     (push "bot/new-thing" "refs/heads/main" (t := creator)) none
   let created := [Facts.fact "created_repository" [.str "bot", .str "new-thing"]]

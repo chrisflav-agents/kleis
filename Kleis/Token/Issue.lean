@@ -116,7 +116,7 @@ def reservedPredicates : List String :=
    "deletes_ref", "wants_object", "discover_service", "body", "request_body",
    -- The shipped GitHub manifest's vocabulary, for the same reason.
    "pr_head", "pr_base", "review_event", "review_comment_id", "label_added",
-   "label_removed", "label_created", "organization", "new_repository",
+   "label_removed", "label_created", "organization", "new_repository", "user_repository",
    "repository_private", "graphql_operation", "created_repository",
    -- How a grant chooses which credential a request is spent on.
    "use_credential"]
