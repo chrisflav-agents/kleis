@@ -26,13 +26,13 @@ private def orchestraToken (grants : List String) (facts : List String)
 request, then each of the token's grants in turn. -/
 def choose (registry : Service.Registry) (token : Biscuit) (method host path : String)
     (body : String := "") (contentType : Option String := none)
-    (remembered : List Builder.Fact := []) :
+    (remembered : List Builder.Fact := []) (extraHeaders : Http.Headers := #[]) :
     Except String Policy.Choice := do
   let bytes := Bytes.ofString body
   let headers : Http.Headers :=
     #[("host", host)] ++ (match contentType with
       | some c => #[("content-type", c)]
-      | none => #[])
+      | none => #[]) ++ extraHeaders
   let request : Model.Request := {
     method, scheme := "https", host, port := 443
     path := Str.pathOnly path

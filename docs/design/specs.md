@@ -532,6 +532,7 @@ hosts = []   # further hosts to claim without an account, so a request there is 
 | caldav | HTTPS (WebDAV) | read, write, delete, manage | `path` (single) | vdirsyncer and khal configs |
 | mail | HTTP, via kleis-mail | list_mailboxes, list_messages, read_message, set_flags, move_message, send | `mailbox`, `move_target` (single), `recipient` (multi) | none |
 | taxis | HTTPS | from taxis's API | `project` (single) | taxis CLI config, placeholder token |
+| google-calendar | HTTPS (Calendar API v3, Meet REST API v2, one `oauth2` credential) | list_calendars, read_settings, read_events (read); insert_event, update_event, delete_event (write); create_space, read_space, update_space (meet) | `calendar`, `event`, `space` (single), `attendee` (multi) | none |
 
 ### Mail
 

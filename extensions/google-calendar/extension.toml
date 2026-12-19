@@ -1,0 +1,47 @@
+# Google Calendar, through its REST API (Calendar API v3), and the Google Meet spaces its events
+# link to (Meet REST API v2). See manifest.toml and README.md.
+
+service = "google-calendar"
+display = "Google Calendar"
+client  = "curl (or any HTTP client) against https://www.googleapis.com/calendar/v3/ and https://meet.googleapis.com/v2/ with no token: kleis attaches the account's; `conferenceDataVersion=1` and `conferenceData.createRequest` for a Google Meet link, or `conferenceData.conferenceId` of a space created at /v2/spaces"
+hosts   = "fixed"
+
+[groups]
+read  = { operations = ["list_calendars", "read_settings", "read_events"], phrase = "list calendars and read the account's settings, calendars and events" }
+write = { operations = ["insert_event", "update_event", "delete_event"], phrase = "create, change and delete events (with Google Meet links)" }
+meet  = { operations = ["create_space", "read_space", "update_space"], phrase = "create Google Meet spaces, and read and configure them (access, Gemini notes, recording, transcripts)" }
+
+[operations]
+list_calendars = "list the calendars the account sees"
+read_settings  = "read the account's calendar settings (time zone, locale)"
+read_events    = "read calendars and their events"
+insert_event   = "create events, with Google Meet links"
+update_event   = "change events"
+delete_event   = "delete events"
+create_space   = "create Google Meet spaces"
+read_space     = "read Google Meet spaces and their settings"
+update_space   = "configure Google Meet spaces: who may join, Gemini notes, recording, transcripts"
+
+[fields.calendar]
+fact   = "calendar"
+type   = "string"
+values = "single"
+phrase = "the calendar's id"
+
+[fields.event]
+fact   = "event"
+type   = "string"
+values = "single"
+phrase = "the event's id"
+
+[fields.attendee]
+fact   = "attendee"
+type   = "string"
+values = "multi"
+phrase = "attendee's address"
+
+[fields.space]
+fact   = "space"
+type   = "string"
+values = "single"
+phrase = "the Meet space's id or meeting code"

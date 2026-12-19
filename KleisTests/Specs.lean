@@ -370,10 +370,305 @@ private def repositoryTests : IO Unit := do
         "datalog = 'repository($o, $r) <- request_host($o), request_path($r);'")] do
     checkEq s!"refused for {why}" (forgeCompiles emit extra) (some false)
 
+/-- The README's spec for the Google Calendar extension: events in one calendar only. -/
+private def calendarKeeper : String := "
+spec calendar-keeper
+  max_ttl 8h
+  account google-calendar/christian
+    allow list_calendars, read_settings
+    allow read_events, write where calendar is \"team@group.calendar.google.com\"
+"
+
+/-- A registry of the shipped Google Calendar extension, one account, and these specs. -/
+private def calendarRegistry (specs : List String) : IO Service.Registry := do
+  let credentials : Array Credential.Record :=
+    #[{ account "google-calendar/christian" "google-calendar" with provider := "oauth2" }]
+  let exts ← [("google-calendar", [])].mapM fun (n, h) => shipped n h
+  let env : Spec.Env := { extensions := exts, credentials, grants := #[] }
+  let compiled ← specs.mapM fun src => match Spec.load src env with
+    | .ok s => pure s
+    | .error e => throw (IO.userError e)
+  pure { manifests := (exts.map (·.2)).toArray
+         grants := (compiled.flatMap fun s => s.accounts.map (·.grant)).toArray
+         extensions := (exts.map (·.1)).toArray
+         specs := compiled.toArray }
+
+private def googleCalendarTests : IO Unit := do
+  group "the google-calendar extension"
+  let (_, gcm) ← shipped "google-calendar" []
+  let g := "www.googleapis.com"
+  let cal := "/calendar/v3/calendars/team@group.calendar.google.com"
+  let about := ["calendar(\"team@group.calendar.google.com\")"]
+  let ev := ["event(\"e1\")"]
+  checkEq "the calendar list is list_calendars"
+    (routeFacts gcm "GET" g "/calendar/v3/users/me/calendarList") ["operation(\"list_calendars\")"]
+  checkEq "and one entry of it is about that calendar"
+    (routeFacts gcm "GET" g "/calendar/v3/users/me/calendarList/primary")
+    ["operation(\"list_calendars\")", "calendar(\"primary\")"]
+  checkEq "the settings are read_settings"
+    (routeFacts gcm "GET" g "/calendar/v3/users/me/settings/timezone") ["operation(\"read_settings\")"]
+  checkEq "a calendar is read_events of it"
+    (routeFacts gcm "GET" g cal) (["operation(\"read_events\")"] ++ about)
+  checkEq "so is listing its events"
+    (routeFacts gcm "GET" g s!"{cal}/events?timeMin=2031-01-01T00:00:00Z") (["operation(\"read_events\")"] ++ about)
+  checkEq "and reading one"
+    (routeFacts gcm "GET" g s!"{cal}/events/e1") (["operation(\"read_events\")"] ++ about ++ ev)
+  checkEq "and its occurrences"
+    (routeFacts gcm "GET" g s!"{cal}/events/e1/instances") (["operation(\"read_events\")"] ++ about ++ ev)
+  checkEq "an id written percent-encoded is the same calendar"
+    (routeFacts gcm "GET" g "/calendar/v3/calendars/team%40group.calendar.google.com/events")
+    (["operation(\"read_events\")"] ++ about)
+  checkEq "an insert, with a Meet link asked for, is insert_event"
+    (routeFacts gcm "POST" g s!"{cal}/events?conferenceDataVersion=1") (["operation(\"insert_event\")"] ++ about)
+  checkEq "so is a quick add"
+    (routeFacts gcm "POST" g s!"{cal}/events/quickAdd?text=Lunch") (["operation(\"insert_event\")"] ++ about)
+  checkEq "a patch is update_event"
+    (routeFacts gcm "PATCH" g s!"{cal}/events/e1?conferenceDataVersion=1") (["operation(\"update_event\")"] ++ about ++ ev)
+  checkEq "so is a replacement"
+    (routeFacts gcm "PUT" g s!"{cal}/events/e1") (["operation(\"update_event\")"] ++ about ++ ev)
+  checkEq "a delete is delete_event"
+    (routeFacts gcm "DELETE" g s!"{cal}/events/e1") (["operation(\"delete_event\")"] ++ about ++ ev)
+  for (m, path) in [
+      -- Other Google APIs.
+      ("GET", "/gmail/v1/users/me/messages"), ("POST", "/gmail/v1/users/me/messages/send"),
+      ("GET", "/drive/v3/files"), ("GET", "/oauth2/v2/userinfo"), ("GET", "/"),
+      ("GET", "/discovery/v1/apis/calendar/v3/rest"), ("POST", "/batch/calendar/v3"),
+      -- Calendars themselves, and what reaches beyond the calendar in the path.
+      ("POST", "/calendar/v3/calendars"), ("DELETE", cal), ("PUT", cal), ("PATCH", cal),
+      ("POST", s!"{cal}/clear"), ("GET", s!"{cal}/acl"), ("POST", s!"{cal}/acl"),
+      ("POST", "/calendar/v3/users/me/calendarList"), ("DELETE", "/calendar/v3/users/me/calendarList/x"),
+      ("POST", s!"{cal}/events/e1/move?destination=other"), ("POST", s!"{cal}/events/import"),
+      ("POST", s!"{cal}/events/watch"), ("POST", "/calendar/v3/channels/stop"),
+      ("POST", "/calendar/v3/freeBusy"), ("GET", "/calendar/v3/colors"),
+      ("POST", s!"{cal}/events/e1"), ("DELETE", s!"{cal}/events"), ("GET", s!"{cal}/events/e1/more")] do
+    checkEq s!"{m} {path} is matched by nothing" (routeFacts gcm m g path) []
+
+  group "events in one Google calendar"
+  let reg ← calendarRegistry [calendarKeeper]
+  let tok ← match specToken ["calendar-keeper"] with
+    | .ok t => pure t
+    | .error e => throw (IO.userError e)
+  let acct := some "google-calendar/christian"
+  let meet := "{\"summary\": \"Sync\", \"start\": {\"dateTime\": \"2031-03-04T10:00:00+01:00\"}, " ++
+    "\"end\": {\"dateTime\": \"2031-03-04T11:00:00+01:00\"}, \"conferenceData\": {\"createRequest\": " ++
+    "{\"requestId\": \"r-1\", \"conferenceSolutionKey\": {\"type\": \"hangoutsMeet\"}}}}"
+  let send (m path : String) (body : String := "") :=
+    spentOn (choose reg tok m g path body (if body.isEmpty then none else some "application/json"))
+  checkEq "lists its calendars" (send "GET" "/calendar/v3/users/me/calendarList") acct
+  checkEq "reads its time zone" (send "GET" "/calendar/v3/users/me/settings/timezone") acct
+  checkEq "reads the calendar's events" (send "GET" s!"{cal}/events?singleEvents=true") acct
+  checkEq "creates an event with a Meet link in it"
+    (send "POST" s!"{cal}/events?conferenceDataVersion=1&sendUpdates=all" meet) acct
+  checkEq "adds a Meet link to one"
+    (send "PATCH" s!"{cal}/events/e1?conferenceDataVersion=1" meet) acct
+  checkEq "replaces one" (send "PUT" s!"{cal}/events/e1" meet) acct
+  checkEq "deletes one" (send "DELETE" s!"{cal}/events/e1") acct
+  checkEq "however the id is written"
+    (send "DELETE" "/calendar/v3/calendars/team%40group.calendar.google.com/events/e1") acct
+  let other := "/calendar/v3/calendars/other@group.calendar.google.com"
+  checkEq "does not read another calendar" (send "GET" s!"{other}/events") none
+  checkEq "nor the account's own" (send "GET" "/calendar/v3/calendars/primary/events") none
+  checkEq "creates nothing in another" (send "POST" s!"{other}/events?conferenceDataVersion=1" meet) none
+  checkEq "changes nothing there" (send "PATCH" s!"{other}/events/e1" meet) none
+  checkEq "deletes nothing there" (send "DELETE" s!"{other}/events/e1") none
+  checkEq "nor in its own" (send "DELETE" "/calendar/v3/calendars/primary/events/e1") none
+  checkEq "moves no event out of the calendar" (send "POST" s!"{cal}/events/e1/move?destination=x") none
+  checkEq "deletes not the calendar itself" (send "DELETE" cal) none
+  checkEq "shares it with nobody"
+    (send "POST" s!"{cal}/acl" "{\"role\": \"owner\", \"scope\": {\"type\": \"user\", \"value\": \"x@example.org\"}}") none
+  checkEq "watches nothing"
+    (send "POST" s!"{cal}/events/watch" "{\"id\": \"c\", \"type\": \"web_hook\", \"address\": \"https://x.example\"}") none
+  checkEq "reads no mail" (send "GET" "/gmail/v1/users/me/messages") none
+  checkEq "sends none" (send "POST" "/gmail/v1/users/me/messages/send" "{\"raw\": \"x\"}") none
+  checkEq "and reads no files" (send "GET" "/drive/v3/files") none
+  checkEq "a body that is not JSON is refused, not passed unread"
+    (spentOn (choose reg tok "POST" g s!"{cal}/events" "summary=x" (some "text/plain"))) none
+
+  group "a Google calendar narrowed to reading"
+  let narrowed ← match Narrow.compile reg ["google-calendar: only read"] with
+    | .ok cs => pure cs
+    | .error e => throw (IO.userError e)
+  let tokR ← match specToken ["calendar-keeper"] [] narrowed with
+    | .ok t => pure t
+    | .error e => throw (IO.userError e)
+  checkEq "still reads" (spentOn (choose reg tokR "GET" g s!"{cal}/events")) acct
+  checkEq "writes nothing"
+    (spentOn (choose reg tokR "POST" g s!"{cal}/events" meet (some "application/json"))) none
+
+  group "Google Calendar invitations bounded by attendee"
+  let reg2 ← calendarRegistry ["
+spec inviter
+  max_ttl 1h
+  account google-calendar/christian
+    allow insert_event where calendar is \"primary\" and attendee all ends_with \"@merten.dev\"
+"]
+  let tokI ← match specToken ["inviter"] with
+    | .ok t => pure t
+    | .error e => throw (IO.userError e)
+  let insert (body : String) :=
+    spentOn (choose reg2 tokI "POST" g "/calendar/v3/calendars/primary/events?sendUpdates=all" body
+      (some "application/json"))
+  checkEq "invites within merten.dev"
+    (insert "{\"summary\": \"s\", \"attendees\": [{\"email\": \"a@merten.dev\"}, {\"email\": \"b@merten.dev\"}]}") acct
+  checkEq "and nobody outside it"
+    (insert "{\"summary\": \"s\", \"attendees\": [{\"email\": \"a@merten.dev\"}, {\"email\": \"spy@example.org\"}]}") none
+
+/-- The README's spec for a secretary: events in the owner's calendar, shared with the account,
+invitations within one domain, and Meet spaces. -/
+private def calendarSecretary : String := "
+spec secretary
+  max_ttl 24h
+  account google-calendar/christian
+    allow list_calendars, read_settings
+    allow read_events, delete_event where calendar is \"christian@merten.dev\"
+    allow insert_event, update_event where calendar is \"christian@merten.dev\" and attendee all ends_with \"@merten.dev\"
+    allow meet
+"
+
+private def googleMeetTests : IO Unit := do
+  group "the google-calendar extension's Meet spaces"
+  let (_, gcm) ← shipped "google-calendar" []
+  let mh := "meet.googleapis.com"
+  checkEq "creating a space is create_space"
+    (routeFacts gcm "POST" mh "/v2/spaces") ["operation(\"create_space\")"]
+  checkEq "reading one is read_space of it"
+    (routeFacts gcm "GET" mh "/v2/spaces/jQCFfuBOdN5z") ["operation(\"read_space\")", "space(\"jQCFfuBOdN5z\")"]
+  checkEq "by its meeting code too"
+    (routeFacts gcm "GET" mh "/v2/spaces/abc-mnop-xyz") ["operation(\"read_space\")", "space(\"abc-mnop-xyz\")"]
+  checkEq "configuring one is update_space of it"
+    (routeFacts gcm "PATCH" mh "/v2/spaces/jQCFfuBOdN5z?updateMask=config.artifactConfig.smartNotesConfig")
+    ["operation(\"update_space\")", "space(\"jQCFfuBOdN5z\")"]
+  for (m, path) in [
+      ("GET", "/v2/spaces"), ("PUT", "/v2/spaces/s1"), ("DELETE", "/v2/spaces/s1"), ("POST", "/v2/spaces/s1"),
+      ("POST", "/v2/spaces/s1:endActiveConference"), ("GET", "/v2/spaces/s1/x"), ("PATCH", "/v2/spaces"),
+      ("GET", "/v2/conferenceRecords"), ("GET", "/v2/conferenceRecords/c1"),
+      ("GET", "/v2/conferenceRecords/c1/participants"), ("GET", "/v2/conferenceRecords/c1/recordings"),
+      ("GET", "/v2/conferenceRecords/c1/recordings/r1"), ("GET", "/v2/conferenceRecords/c1/transcripts"),
+      ("GET", "/v2/conferenceRecords/c1/transcripts/t1/entries"), ("GET", "/v2beta/spaces/s1"),
+      ("POST", "/v2beta/spaces"), ("GET", "/")] do
+    checkEq s!"{m} {path} is matched by nothing" (routeFacts gcm m mh path) []
+  checkEq "a meet route on the other host is matched by nothing"
+    (routeFacts gcm "POST" "www.googleapis.com" "/v2/spaces") []
+
+  group "a calendar shared with the account, by its owner's address"
+  let g := "www.googleapis.com"
+  let own := ["calendar(\"christian@merten.dev\")"]
+  checkEq "an address is a calendar id"
+    (routeFacts gcm "GET" g "/calendar/v3/calendars/christian@merten.dev/events")
+    (["operation(\"read_events\")"] ++ own)
+  checkEq "written percent-encoded, the same one"
+    (routeFacts gcm "POST" g "/calendar/v3/calendars/christian%40merten.dev/events?sendUpdates=all")
+    (["operation(\"insert_event\")"] ++ own)
+
+  group "a secretary: the owner's calendar, invitations within a domain, Meet spaces"
+  let reg ← calendarRegistry [calendarSecretary, calendarKeeper]
+  let tok ← match specToken ["secretary"] with
+    | .ok t => pure t
+    | .error e => throw (IO.userError e)
+  let acct := some "google-calendar/christian"
+  let json := some "application/json"
+  let send (m host path : String) (body : String := "") :=
+    spentOn (choose reg tok m host path body (if body.isEmpty then none else json))
+  let cal := "/calendar/v3/calendars/christian@merten.dev"
+  let inviting (who : List String) : String :=
+    "{\"summary\": \"Sync\", \"start\": {\"dateTime\": \"2031-03-04T10:00:00+01:00\"}, " ++
+    "\"end\": {\"dateTime\": \"2031-03-04T11:00:00+01:00\"}, \"attendees\": [" ++
+    ", ".intercalate (who.map fun a => s!"\{\"email\": \"{a}\"}") ++ "], " ++
+    "\"conferenceData\": {\"conferenceId\": \"abc-mnop-xyz\", \"conferenceSolution\": " ++
+    "{\"key\": {\"type\": \"hangoutsMeet\"}}, \"entryPoints\": [{\"entryPointType\": \"video\", " ++
+    "\"uri\": \"https://meet.google.com/abc-mnop-xyz\"}]}}"
+  let ours := inviting ["anna@merten.dev", "bob@merten.dev"]
+  let theirs := inviting ["anna@merten.dev", "eve@example.org"]
+  checkEq "reads the owner's calendar" (send "GET" g s!"{cal}/events?singleEvents=true") acct
+  for su in ["all", "externalOnly", "none"] do
+    checkEq s!"invites within the domain, sendUpdates={su}"
+      (send "POST" g s!"{cal}/events?conferenceDataVersion=1&sendUpdates={su}" ours) acct
+    checkEq s!"invites nobody outside it, sendUpdates={su}"
+      (send "POST" g s!"{cal}/events?conferenceDataVersion=1&sendUpdates={su}" theirs) none
+    checkEq s!"changes an event's invitations within it, sendUpdates={su}"
+      (send "PATCH" g s!"{cal}/events/e1?sendUpdates={su}" ours) acct
+    checkEq s!"and not to outside it, sendUpdates={su}"
+      (send "PUT" g s!"{cal}/events/e1?sendUpdates={su}" theirs) none
+    checkEq s!"cancels an event, sendUpdates={su}" (send "DELETE" g s!"{cal}/events/e1?sendUpdates={su}") acct
+  checkEq "the owner's address percent-encoded is the same calendar"
+    (send "POST" g "/calendar/v3/calendars/christian%40merten.dev/events?sendUpdates=all" ours) acct
+  checkEq "an event inviting nobody is not one this line admits"
+    (send "POST" g s!"{cal}/events" (inviting [])) none
+  checkEq "nothing in the account's own calendar"
+    (send "POST" g "/calendar/v3/calendars/primary/events?sendUpdates=all" ours) none
+  checkEq "nor in another's"
+    (send "POST" g "/calendar/v3/calendars/someone@merten.dev/events?sendUpdates=all" ours) none
+  checkEq "nor in one whose id only starts like the owner's"
+    (send "DELETE" g "/calendar/v3/calendars/christian@merten.dev.example.org/events/e1") none
+  let smartNotes := "{\"config\": {\"accessType\": \"TRUSTED\", \"entryPointAccess\": \"ALL\", " ++
+    "\"artifactConfig\": {\"smartNotesConfig\": {\"autoSmartNotesGeneration\": \"ON\"}, " ++
+    "\"recordingConfig\": {\"autoRecordingGeneration\": \"OFF\"}, " ++
+    "\"transcriptionConfig\": {\"autoTranscriptionGeneration\": \"OFF\"}}}}"
+  checkEq "creates a Meet space with Gemini's notes" (send "POST" mh "/v2/spaces" smartNotes) acct
+  checkEq "creates a bare one" (send "POST" mh "/v2/spaces" "{}") acct
+  checkEq "reads one" (send "GET" mh "/v2/spaces/jQCFfuBOdN5z") acct
+  checkEq "turns its notes on"
+    (send "PATCH" mh "/v2/spaces/jQCFfuBOdN5z?updateMask=config.artifactConfig.smartNotesConfig" smartNotes) acct
+  checkEq "a space's body that is not JSON is refused, not passed unread"
+    (spentOn (choose reg tok "POST" mh "/v2/spaces" "config=x" (some "text/plain"))) none
+  checkEq "ends no conference" (send "POST" mh "/v2/spaces/jQCFfuBOdN5z:endActiveConference" "{}") none
+  checkEq "deletes no space" (send "DELETE" mh "/v2/spaces/jQCFfuBOdN5z") none
+  checkEq "reads no conference records" (send "GET" mh "/v2/conferenceRecords") none
+  checkEq "nor their participants" (send "GET" mh "/v2/conferenceRecords/c1/participants") none
+  checkEq "nor recordings" (send "GET" mh "/v2/conferenceRecords/c1/recordings/r1") none
+  checkEq "nor transcripts" (send "GET" mh "/v2/conferenceRecords/c1/transcripts/t1/entries") none
+  checkEq "reads no mail" (send "GET" g "/gmail/v1/users/me/messages") none
+  checkEq "and no files" (send "GET" g "/drive/v3/files") none
+
+  group "Meet spaces are their own operations"
+  let tokK ← match specToken ["calendar-keeper"] with
+    | .ok t => pure t
+    | .error e => throw (IO.userError e)
+  checkEq "a spec writing events creates no space"
+    (spentOn (choose reg tokK "POST" mh "/v2/spaces" smartNotes json)) none
+  checkEq "nor configures one"
+    (spentOn (choose reg tokK "PATCH" mh "/v2/spaces/s1?updateMask=config" smartNotes json)) none
+  let regM ← calendarRegistry ["
+spec meet-only
+  max_ttl 1h
+  account google-calendar/christian
+    allow update_space where space is \"jQCFfuBOdN5z\"
+"]
+  let tokM ← match specToken ["meet-only"] with
+    | .ok t => pure t
+    | .error e => throw (IO.userError e)
+  let sendM (m host path : String) (body : String := "") :=
+    spentOn (choose regM tokM m host path body (if body.isEmpty then none else json))
+  checkEq "a spec configuring one space configures it"
+    (sendM "PATCH" mh "/v2/spaces/jQCFfuBOdN5z?updateMask=config" smartNotes) acct
+  checkEq "and no other" (sendM "PATCH" mh "/v2/spaces/other?updateMask=config" smartNotes) none
+  checkEq "creates none" (sendM "POST" mh "/v2/spaces" smartNotes) none
+  checkEq "reads none" (sendM "GET" mh "/v2/spaces/jQCFfuBOdN5z") none
+  checkEq "and writes no event" (sendM "POST" g s!"{cal}/events" ours) none
+
+  group "a Google request's method override does not reach Google"
+  let overriding := #[("x-http-method-override", "DELETE"), ("x-http-method", "DELETE"),
+    ("x-method-override", "DELETE"), ("cookie", "SID=x"), ("x-goog-api-key", "k"),
+    ("authorization", "Bearer mine")]
+  for (host, m, path, body) in [(mh, "PATCH", "/v2/spaces/jQCFfuBOdN5z?updateMask=config", smartNotes),
+      (mh, "POST", "/v2/spaces", smartNotes), (g, "POST", s!"{cal}/events?sendUpdates=all", ours)] do
+    match choose reg tok m host path body json [] overriding with
+    | .error e => check s!"{m} {host}: decided" false e
+    | .ok c => match c.outcome.authorized with
+      | none => check s!"{m} {host}: authorized" false
+      | some a => match Credential.bind a (Credential.Secret.ofString "access-token") with
+        | .error e => check s!"{m} {host}: the credential binds" false e.toString
+        | .ok out =>
+          for h in ["x-http-method-override", "x-http-method", "x-method-override", "cookie",
+              "x-goog-api-key"] do
+            check s!"{m} {host}: {h} is stripped" (!Http.Headers.contains out.headers h)
+          checkEq s!"{m} {host}: the account's token replaces the client's"
+            (Http.Headers.findAll out.headers "authorization") #["Bearer access-token"]
+
 def specTests : IO Unit := do
   group "the shipped extensions load and agree with their manifests"
   for (n, h) in [("github", []), ("zulip", ["z.example"]), ("caldav", ["d.example"]), ("mail", []),
-                 ("taxis", ["t.example"]), ("diff-reviewer", ["r.example"])] do
+                 ("taxis", ["t.example"]), ("diff-reviewer", ["r.example"]), ("google-calendar", [])] do
     let ok ← try let _ ← shipped n h; pure true catch _ => pure false
     check s!"{n}" ok
 
@@ -1174,6 +1469,8 @@ spec clerk
       "[[route]]\nmatch = \"GET * /\"\nemit = ['operation(\"unrouted\")']\n")).toOption.isNone
 
   repositoryTests
+  googleCalendarTests
+  googleMeetTests
 
   group "a request's framing does not depend on how it arrives"
   let feedIn (data : Bytes) (piece : Nat) : IO Net.Stream := do
