@@ -967,7 +967,7 @@ M1 through M4 of the original plan are implemented and exercised by
 | Rewrite mode (§6.1) | done |
 | `CONNECT` interception (§6.2) | done — local CA, per-SNI leaves, TLS both sides |
 | Transparent mode (§6.3) | not implemented; the same code path minus `CONNECT` |
-| Decoders: `json`, `graphql`, `form`, `multipart`, `git-receive-pack`, `git-upload-pack` | done; a binding may be limited to a route |
+| Decoders: `json`, `graphql`, `form`, `multipart`, `git-receive-pack`, `git-upload-pack` | done; a binding may be limited to a route; `refuse` makes the bodies of a media type undecodable, and so refused |
 | `exec` decoder | done — a CSV service with a four-line Python decoder is in the tests |
 | Primitive facts, body flattening, routes, manifest rules (§3) | done |
 | Grants, checks, policies, externs, revocation (§4) | done |

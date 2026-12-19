@@ -112,6 +112,13 @@ def wireTests : IO Unit := do
   checkEq "by media type"
     ((Wire.byMedia? "application/json; charset=utf-8").map (·.name)) (some "json")
   checkEq "by name" ((Wire.byName? "git-receive-pack").map (·.name)) (some "git-receive-pack")
+  match Wire.byName? "refuse" with
+  | some d => match d.step (Bytes.ofString "{}") true with
+    | .opaque => check "refuse reads nothing, not even JSON" true
+    | _ => check "refuse reads nothing, not even JSON" false
+  | none => check "refuse is shipped" false
+  checkEq "and claims no media type of its own"
+    (Wire.shipped.filter (·.media.contains "application/json") |>.map (·.name)) ["json"]
   checkEq "unknown media type" ((Wire.byMedia? "application/octet-stream").map (·.name)) none
 
 end KleisTests

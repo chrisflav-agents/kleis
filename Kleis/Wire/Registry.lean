@@ -21,7 +21,7 @@ namespace Wire
 /-- Every shipped decoder. -/
 def shipped : List PureDecoder :=
   [jsonDecoder, graphqlDecoder, formDecoder, multipartDecoder, gitReceivePackDecoder,
-   gitUploadPackDecoder, opaqueDecoder]
+   gitUploadPackDecoder, opaqueDecoder, refuseDecoder]
 
 /-- Look up a decoder by the name a manifest uses. -/
 def byName? (name : String) : Option PureDecoder :=

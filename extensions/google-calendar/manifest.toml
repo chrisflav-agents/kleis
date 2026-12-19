@@ -51,26 +51,40 @@ attendee($a) <-
 provider = "oauth2"
 hosts    = ["www.googleapis.com", "meet.googleapis.com"]
 # A browser session must not ride along with the token, nor a key of the client's own choosing,
-# nor a method override, on either host: Google honours `X-HTTP-Method-Override`, which would turn a POST a
-# route allowed as an insert into whatever method the header names.
-strip    = ["cookie", "x-goog-api-key", "x-http-method-override", "x-http-method", "x-method-override"]
+# nor a project of its choosing to bill and to check quota and API enablement against
+# (`X-Goog-User-Project`), nor a method override, on either host: Google honours
+# `X-HTTP-Method-Override`, which would turn a POST a route allowed as an insert into whatever
+# method the header names.
+strip    = ["cookie", "x-goog-api-key", "x-goog-user-project", "x-http-method-override",
+            "x-http-method", "x-method-override"]
 
 [[credential.inject]]
 kind     = "header"
 name     = "Authorization"
 template = "Bearer {{secret}}"
 
-# Every write is JSON, whatever the client calls it: Google reads it as JSON regardless, so a
-# body labelled `text/plain` must not pass unread. A body that is not JSON is undecodable, and
-# refused.
+# Every write is JSON, and only a body labelled `application/json` is read as JSON. Any other
+# label is refused, not decoded as JSON nor relayed unread: Google parses `text/plain` as JSON
+# regardless, and its newer APIs take `application/json+protobuf` -- a JSON array read by field
+# number, which kleis would read as something else. A request with no body needs no label.
 [[decoder]]
-media   = ["*"]
+media   = ["application/json"]
 decoder = "json"
 match   = "POST|PUT|PATCH|DELETE www.googleapis.com /{rest*}"
 
 [[decoder]]
 media   = ["*"]
+decoder = "refuse"
+match   = "POST|PUT|PATCH|DELETE www.googleapis.com /{rest*}"
+
+[[decoder]]
+media   = ["application/json"]
 decoder = "json"
+match   = "POST|PUT|PATCH|DELETE meet.googleapis.com /{rest*}"
+
+[[decoder]]
+media   = ["*"]
+decoder = "refuse"
 match   = "POST|PUT|PATCH|DELETE meet.googleapis.com /{rest*}"
 
 # ---------------------------------------------------------------- the account

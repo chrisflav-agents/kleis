@@ -80,5 +80,14 @@ def opaqueDecoder : PureDecoder where
   media := #[]
   step := fun _ _ => .opaque
 
+/-- A decoder that reads nothing, and says so: a body bound to it is
+undecodable, and refused by the authorizer's guard.  For a manifest to refuse
+the bodies of a media type it does not mean to read (`media = ["*"]` below a
+binding of the one it does), rather than let them pass unread. -/
+def refuseDecoder : PureDecoder where
+  name := "refuse"
+  media := #[]
+  step := fun _ _ => .opaque
+
 end Wire
 end Kleis
