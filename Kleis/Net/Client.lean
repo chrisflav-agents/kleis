@@ -86,16 +86,17 @@ def readResponse (s : Stream) (method : String) (maxBody : Nat) : IO Fetched := 
 /-- Open a connection to an origin, wrapping it in TLS when the scheme calls
 for it. -/
 def openOrigin (clientCtx : Tls.Context) (scheme host : String) (port : UInt16)
-    (allow : Option (Std.Net.SocketAddress → Bool) := none) : IO Stream := do
+    (allow : Option (Std.Net.SocketAddress → Bool) := none) (idleSeconds : Nat := 0) :
+    IO Stream := do
   let raw ← match allow with
-    | some a => Tcp.connectChecked host port a
-    | none => Tcp.connect host port
+    | some a => Tcp.connectChecked host port a idleSeconds
+    | none => Tcp.connect host port idleSeconds
   if scheme == "https" then tlsClient clientCtx raw host else pure raw
 
 /-- Make one request and read the response. -/
 def fetch (clientCtx : Tls.Context) (method url : String)
     (headers : Http.Headers := #[]) (body : Bytes := ByteArray.empty)
-    (maxBody : Nat := 1048576) : IO Fetched := do
+    (maxBody : Nat := 1048576) (idleSeconds : Nat := 60) : IO Fetched := do
   let (scheme, rest) :=
     if url.startsWith "https://" then ("https", Str.stripPrefix url "https://")
     else if url.startsWith "http://" then ("http", Str.stripPrefix url "http://")
@@ -106,7 +107,7 @@ def fetch (clientCtx : Tls.Context) (method url : String)
   let (host, port) := match Str.splitOnce? authority ":" with
     | some (h, p) => (h, (p.toNat?.getD (if scheme == "https" then 443 else 80)))
     | none => (authority, if scheme == "https" then 443 else 80)
-  let stream ← openOrigin clientCtx scheme host (UInt16.ofNat port)
+  let stream ← openOrigin clientCtx scheme host (UInt16.ofNat port) (idleSeconds := idleSeconds)
   try
     let headers := headers
       |> (Http.Headers.set · "host" authority)

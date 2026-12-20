@@ -57,12 +57,15 @@ def Pool.take? (p : Pool) (key : String) : IO (Option Net.Stream) := do
 /-- Put a connection back after its response was relayed in full. -/
 def Pool.put (p : Pool) (key : String) (s : Net.Stream) : IO Unit := do
   let now ← Store.now
+  -- Stale entries go here as well as in `take?`, which only a request that may reuse a
+  -- connection calls: otherwise they would stay, each with a TLS session, until one did.
   let evicted ← p.idle.modifyGet fun entries =>
-    let entries := entries.push (key, s, now)
+    let stale := entries.filter fun (_, _, t) => now > t + p.maxIdle
+    let entries := (entries.filter fun (_, _, t) => now ≤ t + p.maxIdle).push (key, s, now)
     if entries.size > p.capacity then
-      (entries[0]?.map (·.2.1), entries.eraseIdxIfInBounds 0)
-    else (none, entries)
-  if let some old := evicted then
+      (stale.map (·.2.1) ++ (entries[0]?.map (·.2.1)).toArray, entries.eraseIdxIfInBounds 0)
+    else (stale.map (·.2.1), entries)
+  for old in evicted do
     try old.close catch _ => pure ()
 
 /-- Facts remembered for tokens: what a route's `on_success` asked to be kept
@@ -112,6 +115,10 @@ def Memory.add (m : Memory) (token : LeanBiscuit.Token.Biscuit) (facts : List Bu
   if key.isEmpty then return
   let expires := ((← Token.findIssuedExactly? key).map (·.expires)).getD 0
   m.entries.atomically do
+    -- What expired goes from memory as it would on the next start, so a daemon that runs
+    -- for months does not carry the facts of every token it ever served.
+    let now ← Store.now
+    modify fun es => es.filter fun (_, _, e) => e == 0 || e > now
     for f in facts do
       let some fj := Token.factToJson? f | continue
       let rendered := Json.render fj
@@ -194,7 +201,7 @@ def Context.reload (ctx : Context) : IO Unit := do
   ctx.declared.set declared
   -- A union, not a replacement: a revocation an issuer made a moment ago is in memory
   -- and on disk, but a read of the file that raced its write would drop it.
-  ctx.revocations.modify fun r => { r with ids := revocations.ids ++ r.ids.filter (!revocations.ids.contains ·) }
+  ctx.revocations.modify revocations.merge
   ctx.credentials.clear
 
 /-- What the files a reload reads look like now: each one's path and modification
@@ -250,13 +257,13 @@ partial def Context.watch (ctx : Context) (log : String → IO Unit)
         -- Revocations do not depend on the rest loading.
         try
           let disk ← Token.loadRevocations
-          ctx.revocations.modify fun r => { r with ids := disk.ids ++ r.ids.filter (!disk.ids.contains ·) }
+          ctx.revocations.modify disk.merge
           reloaded := true
         catch _ => pure ()
     else if now.2 != last.2 then
       try
         let disk ← Token.loadRevocations
-        ctx.revocations.modify fun r => { r with ids := disk.ids ++ r.ids.filter (!disk.ids.contains ·) }
+        ctx.revocations.modify disk.merge
         reloaded := true
       catch e => log s!"kleis: the revocation list did not load: {e}"
     if reloaded && now.2 != last.2 then

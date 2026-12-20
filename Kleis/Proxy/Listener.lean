@@ -30,7 +30,7 @@ no measure that decreases.  This is the boundary the design draws — everything
 from `Kleis.Model` through `Kleis.Policy` is total, and the loops that are not
 are the ones whose whole purpose is to run forever. -/
 partial def acceptLoop (ctx : Context) (server : Std.Internal.UV.TCP.Socket) : IO Unit := do
-  let client ← Net.Tcp.accept server
+  let client ← Net.Tcp.accept server ctx.config.idleTimeoutSeconds
   let peer := client.describe
   let _ ← IO.asTask (prio := .dedicated) do
     try

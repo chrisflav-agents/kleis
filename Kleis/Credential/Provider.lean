@@ -62,6 +62,18 @@ structure Cache where
 /-- An empty cache. -/
 def Cache.create : IO Cache := do return { entries := ← IO.mkRef #[], missing := ← IO.mkRef #[] }
 
+/-- How many live credentials are cached at most. -/
+def entryCap : Nat := 1024
+
+/-- The cache's entries with `live` stored under `key`.  Expired entries go when something
+is stored, so the cache holds live tokens only; and past `entryCap` the oldest go too, since
+there are as many keys as narrowings grants ask for, and an expiry an hour away is no bound
+on how many arrive within the hour. -/
+def Cache.stored (es : Array (String × Live)) (key : String) (live : Live) (now : Nat) :
+    Array (String × Live) :=
+  let es := (es.filter fun (k, l) => k != key && l.fresh now 0).push (key, live)
+  if es.size > entryCap then es.extract (es.size - entryCap) es.size else es
+
 /-- How long an owner found to have no installation is believed to have none. -/
 def missingInstallationTtl : Nat := 600
 
@@ -314,10 +326,8 @@ private def resolveUnconfined (cache : Cache) (ctx : Net.Tls.Context) (record : 
     match Array.find? (fun (k, _) => k == key) (← cache.entries.get) with
     | some (_, live) => return if live.fresh now then some live.secret else none
     | none => return none
-  -- Expired entries go when something is stored, so the cache holds live tokens only.
   let store (key : String) (live : Live) : IO Unit :=
-    cache.entries.modify fun es =>
-      (Array.filter (fun (k, l) => k != key && l.fresh now 0) es).push (key, live)
+    cache.entries.modify (Cache.stored · key live now)
   if record.provider == "github-app" then
     let keyed := perOwner record.config
     let configured := record.config.str? "owner"

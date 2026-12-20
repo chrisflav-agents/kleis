@@ -155,6 +155,11 @@ structure Config where
   /-- How long an idle connection to an origin is kept for reuse, in seconds.
   Zero turns reuse off. -/
   upstreamIdleSeconds : Nat := 30
+  /-- How long a connection — a client's, or one to an origin — may go without a byte
+  read or written before it is closed, in seconds.  Zero never closes one.  A peer that
+  goes silent otherwise holds a thread, two descriptors and its buffers for as long as
+  the daemon runs. -/
+  idleTimeoutSeconds : Nat := 300
   /-- Whether to write an audit record for every decision. -/
   audit : Bool := true
   /-- Hosts no manifest claims that a bearer may still reach through this
@@ -288,6 +293,7 @@ def Config.ofToml (source : String) : Except String Config := do
     maxBodyFacts := ((limits.int? "max_body_facts").getD 256).toNat
     maxRequestsPerConnection := ((limits.int? "max_requests_per_connection").getD 100).toNat
     upstreamIdleSeconds := ((limits.int? "upstream_idle_seconds").getD 30).toNat
+    idleTimeoutSeconds := ((limits.int? "idle_timeout_seconds").getD 300).toNat
     audit := (j.bool? "audit").getD true
     passthrough := (j.arr? "passthrough").filterMap Json.asString?
     passthroughPorts := match (j.arr? "passthrough_ports").filterMap Json.asInt? with

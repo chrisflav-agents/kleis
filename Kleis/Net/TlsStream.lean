@@ -52,6 +52,9 @@ private def runHandshake (inner : Stream) (s : Tls.Session) (what : String) : IO
         go fuel
   go 256
 
+/-- The most plaintext handed to the session at once: four TLS records. -/
+private def writeSlice : Nat := 65536
+
 /-- Wrap an established session as a stream. -/
 private def sessionStream (inner : Stream) (s : Tls.Session) (describe : String) : Stream where
   read := fun max => do
@@ -74,7 +77,13 @@ private def sessionStream (inner : Stream) (s : Tls.Session) (describe : String)
       match fuel with
       | 0 => throw (IO.userError "the TLS session stopped accepting data")
       | fuel + 1 =>
-        let n ← Tls.writeRaw s (Bytes.drop b off)
+        -- A slice at a time, each sent before the next is encrypted: handed the whole of a
+        -- large write, the session would encrypt all of it into its output buffer, which
+        -- `flushOut` then copies out whole — three copies of a held request's body at once
+        -- — and each retry would copy what remains of it again.
+        let slice := if off == 0 && b.size ≤ writeSlice then b
+          else b.extract off (min b.size (off + writeSlice))
+        let n ← Tls.writeRaw s slice
         flushOut inner s
         if n == 0 then do
           -- The session wants to read before it can write again: a
@@ -84,7 +93,7 @@ private def sessionStream (inner : Stream) (s : Tls.Session) (describe : String)
           Tls.feed s chunk
           pump off fuel
         else pump (off + n.toNat) fuel
-    pump 0 1024
+    pump 0 (b.size / writeSlice + 1024)
   close := do
     try Tls.close s; flushOut inner s catch _ => pure ()
     inner.close

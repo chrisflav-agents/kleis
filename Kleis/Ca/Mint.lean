@@ -136,27 +136,42 @@ def Root.mint (r : Root) (host : String) : IO Pair := do
 Minting is a scalar multiplication and a signature — not free, and a client
 opening ten connections to one host should pay for it once.  Contexts rather
 than certificates are cached because building the context is what OpenSSL
-charges for. -/
+charges for.
+
+Bounded: the name comes from the client's ClientHello, so a client could otherwise
+grow the cache by one context for every name it cared to make up.  The least
+recently used goes first. -/
 structure Cache where
   /-- The root doing the signing. -/
   root : Root
-  /-- Host to context. -/
+  /-- Host to context, most recently used last. -/
   entries : IO.Ref (Array (String × Net.Tls.Context))
+  /-- How many contexts are kept at most. -/
+  capacity : Nat := 256
 
 /-- A fresh cache. -/
-def Cache.create (root : Root) : IO Cache := do
-  return { root, entries := ← IO.mkRef #[] }
+def Cache.create (root : Root) (capacity : Nat := 256) : IO Cache := do
+  return { root, entries := ← IO.mkRef #[], capacity }
 
 /-- The server context for a host, minting and caching if needed. -/
 def Cache.contextFor (c : Cache) (host : String) : IO Net.Tls.Context := do
   let host := Str.toLowerAscii host
-  let current ← c.entries.get
-  match Array.find? (fun (h, _) => h == host) current with
-  | some (_, ctx) => return ctx
+  let hit ← c.entries.modifyGet fun es =>
+    match es.findIdx? (fun (h, _) => h == host) with
+    | some i =>
+      match es[i]? with
+      | some e => (some e.2, (es.eraseIdxIfInBounds i).push e)
+      | none => (none, es)
+    | none => (none, es)
+  match hit with
+  | some ctx => return ctx
   | none => do
     let pair ← c.root.mint host
     let ctx ← Net.Tls.mkServerContext pair.certPem pair.keyPem
-    c.entries.modify (·.push (host, ctx))
+    -- Two connections minting for the same name at once keep one context, not two.
+    c.entries.modify fun es =>
+      let es := (es.filter (·.1 != host)).push (host, ctx)
+      if es.size > c.capacity then es.extract (es.size - c.capacity) es.size else es
     return ctx
 
 end Ca

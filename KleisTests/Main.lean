@@ -10,6 +10,7 @@ import KleisTests.Ca
 import KleisTests.Orchestra
 import KleisTests.Specs
 import KleisTests.Approval
+import KleisTests.Bounds
 
 /-!
 # The test driver
@@ -51,4 +52,5 @@ def main : IO UInt32 := do
   specTests
   approvalTests
   tlsTests
+  boundsTests
   report

@@ -20,14 +20,21 @@ set -uo pipefail
 
 enter() { cd "$1" || { printf 'kleis-soak: cannot enter %s\n' "$1" >&2; exit 1; }; }
 
+# Nothing from the invoking environment steers the clients elsewhere: every request
+# goes to the daemon under test, and git trusts its CA alone.
+unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy NO_PROXY no_proxy GIT_SSL_CAINFO \
+  GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 SSL_CERT_FILE CURL_CA_BUNDLE
+
 ROUNDS="${1:-200}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="$(mktemp -d)"
 CSV="${2:-$WORK/soak.csv}"
 export KLEIS_HOME="$WORK/home"
 export KLEIS_STORE_KEY="$(printf '%064d' 7)"
-KLEIS="$ROOT/.lake/build/bin/kleis"
-KLEISD="$ROOT/.lake/build/bin/kleisd"
+# `KLEIS_BIN` runs another build, to compare a change against what it changed.
+BIN="${KLEIS_BIN:-$ROOT/.lake/build/bin}"
+KLEIS="$BIN/kleis"
+KLEISD="$BIN/kleisd"
 
 cleanup() {
   [ -n "${KLEISD_PID:-}" ] && kill "$KLEISD_PID" 2>/dev/null
@@ -64,6 +71,11 @@ upstream_ca_file = "$WORK/origin.crt"
 passthrough = ["localhost"]
 passthrough_ports = [$ORIGIN_PORT]
 passthrough_internal = true
+
+[limits]
+# Short, so that the idle period after the load shows whether silent connections are
+# reaped: the settle phase is longer than this.
+idle_timeout_seconds = ${SOAK_IDLE_TIMEOUT:-30}
 
 [approvals]
 max_pending = 100000
@@ -174,6 +186,9 @@ CA="$("$KLEIS" ca)"
 export GIT_CONFIG_GLOBAL="$WORK/gitconfig"
 git config --global http.proxy "http://kleis:$GIT_TOKEN@127.0.0.1:$KLEIS_PORT"
 git config --global http.proxyAuthMethod basic
+# One request with a length rather than a `0000` probe followed by a chunked body: the
+# probe has no ref updates, which the grant here refuses as undecodable.
+git config --global http.postBuffer 268435456
 git config --global http.sslCAInfo "$CA"
 git config --global user.email soak@example.org
 git config --global user.name soak

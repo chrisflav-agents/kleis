@@ -272,6 +272,8 @@ def stall():
 def run(kind, fn):
     try:
         fn()
+    except subprocess.CalledProcessError as e:
+        note(kind, (e.stderr or b"").decode(errors="replace").strip() or e)
     except Exception as e:
         note(kind, e)
 
@@ -284,6 +286,7 @@ threading.Thread(target=sampler, daemon=True).start()
 time.sleep(2)
 pool = ThreadPoolExecutor(args.workers)
 started = time.time()
+warm = samples[-1]
 for r in range(args.rounds):
     if r == max(1, args.rounds // 10):
         phase[0] = "load"

@@ -1,0 +1,123 @@
+import KleisTests.Harness
+
+/-!
+# What the daemon keeps, and for how long
+
+Everything a long-running kleisd holds on to between requests is bounded, and every
+connection ends once its peer goes silent.  Each of these was once unbounded, and a
+daemon serving many agents for weeks grew past a gigabyte.
+-/
+
+namespace KleisTests
+
+open Kleis LeanBiscuit
+
+def boundsTests : IO Unit := do
+  group "bounds on what the daemon keeps"
+
+  -- Certificates: the name is the client's to choose.
+  let root ← Ca.loadOrCreateRoot
+  let cache ← Ca.Cache.create root (capacity := 2)
+  let _ ← cache.contextFor "a.example"
+  let _ ← cache.contextFor "b.example"
+  -- Using `a` again makes `b` the least recently used.
+  let _ ← cache.contextFor "A.example"
+  let _ ← cache.contextFor "c.example"
+  let names := (← cache.entries.get).map (·.1)
+  checkEq "the context cache keeps at most its capacity" names.size 2
+  check "and drops the least recently used" (names == #["a.example", "c.example"]) s!"{names}"
+
+  -- Live credentials: as many keys as narrowings, so a cap as well as expiry.
+  let live (expires : Option Nat) : Credential.Live :=
+    { secret := Credential.Secret.ofString "s", expires }
+  let mut es : Array (String × Credential.Live) := #[]
+  for i in [0:Credential.entryCap + 10] do
+    es := Credential.Cache.stored es s!"k{i}" (live (some 10000)) 100
+  checkEq "the credential cache keeps at most its cap" es.size Credential.entryCap
+  check "and drops the oldest" ((es[0]?.map (·.1)) == some "k10")
+  let swept := Credential.Cache.stored #[("old", live (some 50)), ("same", live none)] "same"
+    (live none) 100
+  check "an expired credential goes when another is stored"
+    (swept.map (·.1) == #["same"]) s!"{swept.map (·.1)}"
+
+  -- Revocations: a union taken through a set, which keeps what only memory has.
+  let disk : Token.Revocations := { ids := ["a", "b"] }
+  let merged := disk.merge { ids := ["c", "a", "d"] }
+  checkEq "a reload keeps the revocations only memory has" merged.ids ["a", "b", "c", "d"]
+  let many : Token.Revocations := { ids := (List.range 20000).map toString }
+  let t0 ← IO.monoMsNow
+  let merged := many.merge { ids := (List.range 20000).map (toString <| · + 10000) }
+  let took := (← IO.monoMsNow) - t0
+  checkEq "the union of long lists is right" merged.ids.length 30000
+  check "and is not quadratic in their length" (took < 2000) s!"{took} ms"
+
+  -- Idle origin connections: put back sweeps the stale ones, not only take.
+  let closedCount ← IO.mkRef 0
+  let fake (name : String) : Net.Stream :=
+    { read := fun _ => pure ByteArray.empty, write := fun _ => pure ()
+      close := closedCount.modify (· + 1), describe := name }
+  let pool ← Proxy.Pool.create 30
+  pool.idle.set #[("x", fake "stale", 0)]
+  pool.put "y" (fake "fresh")
+  checkEq "putting a connection back closes the stale ones" (← closedCount.get) 1
+  checkEq "and keeps only the fresh" ((← pool.idle.get).map (·.2.1.describe)) #["fresh"]
+
+  group "connections end when their peer goes silent"
+  let (server, port) ← Net.Tcp.listen "127.0.0.1" 0
+  let accepted ← IO.asTask (prio := .dedicated) do
+    let s ← Net.Tcp.accept server (idleSeconds := 1)
+    let t0 ← IO.monoMsNow
+    -- The client sends nothing: the read must end, not wait for ever.
+    let got ← s.read 4096
+    return (got.size, (← IO.monoMsNow) - t0)
+  let client ← Net.Tcp.connect "127.0.0.1" port
+  match ← IO.wait accepted with
+  | .ok (n, waited) =>
+    checkEq "a read on a silent connection ends" n 0
+    check "after the idle timeout" (waited ≥ 500 && waited < 10000) s!"{waited} ms"
+  | .error e => check "the silent connection was closed" false (toString e)
+  client.close
+
+  -- Activity puts the deadline off: a slow but steady peer is not cut off.
+  let (server, port) ← Net.Tcp.listen "127.0.0.1" 0
+  let steady ← IO.asTask (prio := .dedicated) do
+    let s ← Net.Tcp.accept server (idleSeconds := 1)
+    let mut total := 0
+    for _ in [0:10] do
+      let got ← s.read 4096
+      if got.size == 0 then break
+      total := total + got.size
+    s.close
+    return total
+  let client ← Net.Tcp.connect "127.0.0.1" port
+  for _ in [0:4] do
+    IO.sleep 600
+    client.write (Bytes.ofString "tick")
+  client.close
+  match ← IO.wait steady with
+  | .ok n => checkEq "a peer that keeps talking within the timeout is not cut off" n 16
+  | .error e => check "the steady connection was served" false (toString e)
+
+  group "large writes through TLS"
+  -- Sliced: a write bigger than the slice arrives whole and in order.
+  let cache ← Ca.Cache.create root
+  let caFile := ((← Dirs.ca) / "ca.crt").toString
+  Store.writePublic (System.FilePath.mk caFile) root.pem
+  let (server, port) ← Net.Tcp.listen "127.0.0.1" 0
+  let size := 3 * 1024 * 1024 + 17
+  let payload := ByteArray.mk ((Array.range size).map fun i => UInt8.ofNat (i % 251))
+  let sender ← IO.asTask (prio := .dedicated) do
+    let raw ← Net.Tcp.accept server
+    let (hello, sni) ← Proxy.peekSni raw
+    let tls ← Net.tlsServer (← cache.contextFor (sni.getD "localhost")) raw hello
+    tls.write payload
+    tls.close
+  let clientCtx ← Net.Tls.mkClientContext caFile
+  let tls ← Net.tlsClient clientCtx (← Net.Tcp.connect "127.0.0.1" port) "big.example"
+  let got ← tls.readExactly size
+  tls.close
+  let _ ← IO.wait sender
+  checkEq "a large write arrives whole" got.size size
+  check "and in order" (got == payload)
+
+end KleisTests
