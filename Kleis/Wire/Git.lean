@@ -165,7 +165,14 @@ def gitUploadPackDecoder : PureDecoder where
   media := #["application/x-git-upload-pack-request"]
   step := fun buf complete =>
     if isProbe buf complete then
-      .done (.map [(.str "kind", .str "probe"), (.str "probe", .bool true)]) buf.size
+      .done (.map [
+        (.str "kind", .str "upload-pack"),
+        (.str "probe", .bool true),
+        (.str "capabilities", .array []),
+        (.str "wants", .array []),
+        (.str "want_count", .integer 0),
+        (.str "haves", .array []),
+        (.str "done", .bool false)]) buf.size
     else
     match readPkts buf 0 (buf.size + 1) [] with
     | .malformed => .opaque
@@ -188,6 +195,7 @@ def gitUploadPackDecoder : PureDecoder where
               some (Value.str (Str.stripPrefix l "ref-prefix ")) else none
           .done (.map [
             (.str "kind", .str "v2"),
+            (.str "probe", .bool false),
             (.str "command", .str command),
             (.str "args", .array (args.map Value.str)),
             (.str "wants", .array wants),
@@ -200,6 +208,7 @@ def gitUploadPackDecoder : PureDecoder where
             if l.startsWith "have " then some (Value.str (Str.stripPrefix l "have ")) else none
           .done (.map [
             (.str "kind", .str "upload-pack"),
+            (.str "probe", .bool false),
             (.str "capabilities", .array (caps.map Value.str)),
             (.str "wants", .array wants),
             (.str "want_count", .integer wants.length),
