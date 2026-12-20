@@ -264,7 +264,24 @@ withdraw, the requests made by any other unattenuated token of the same *identit
 of its authority block — every fact (bearer, grants, specs, `issuer`, `issued_by`, every fact an
 issuer stated), every rule and every check but the expiry (`Token.identityOf?`).  Tokens issued
 alike at different times share it; a token for another bearer, other specs or grants, other
-facts or other narrowing checks does not, and gets 404 as before.  Attenuated tokens take no part
+facts or other narrowing checks does not, and gets 404 as before.
+
+Same identity has to mean same principal, and nothing in an authority block is unique to one
+except the bearer's name, as whoever issued the token chose it.  So only a token whose bearer was
+*named* has an identity.  When the bearer is left out, kleis fills in a default — `unnamed` for
+`kleis token issue`, `<issuer>:unnamed` for `POST /.kleis/v1/tokens` and spec-based `POST
+/.kleis/v1/derive` — and an issuer that mints one token per job that way gives every job with
+the same grants and facts the same authority block: different principals, which must not read
+each other's requests or withdraw them.  A token with such a bearer (`Token.defaultBearer`; a
+bearer spelled that way on purpose counts the same) has no identity and is matched by the prefix
+rule alone.  Tokens issued by an issuer (`issued_by`) take part like any other when the bearer is
+named, which is what an orchestrator rotating a job's token needs; **an issuer must give each
+principal a bearer of its own** — two jobs given the same bearer are, to kleis, one principal.
+
+And as defence in depth, a caller that sees a request only by identity — not as the token that
+made it, nor an attenuation of it — is told where it stands, not what came back: the answer's
+`result` has the origin's status and the error, without the headers and body (which may carry
+whatever the origin returned to the earlier token).  Attenuated tokens take no part
 on either side: a token derived from another shares its parent's authority block, and is still a
 task of its own — its parent and siblings do not see its requests, nor it theirs, beyond the
 prefix rule above.  The alternative — carrying pending requests over to the new token when it is

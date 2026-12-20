@@ -225,9 +225,10 @@ private def asTap (action : String) : Json → Json
 
 /-- A token for the local grant issued to `bearer` at `issued`, valid for `lifetime`: two issued
 alike at different times are the same identity under different revocation ids. -/
-private def issuedToken (bearer : String) (issued : Nat) (lifetime : Nat := 3600) : IO Biscuit := do
+private def issuedToken (bearer : String) (issued : Nat) (lifetime : Nat := 3600)
+    (issuedBy : Option String := none) : IO Biscuit := do
   let (t, _) ← IO.ofExcept (Token.issue (fixedKey 7)
-    { grants := ["local"], bearer, lifetime } issued (fixedKey 9))
+    { grants := ["local"], bearer, lifetime, issuedBy } issued (fixedKey 9))
   return t
 
 /-- A token's identity and expiry, read from the token itself. -/
@@ -258,6 +259,11 @@ def tokenIdentityTests : IO Unit := do
   let derived ← IO.ofExcept ((Biscuit.append a (fixedKey 12)
     { checks := [Token.expiryCheck 1700000060] }).mapError TokenError.toString)
   checkEq "a derived token's own expiry counts" (Token.expiryOf? derived) (some 1700000060)
+  check "nor does a token whose bearer was left to the default"
+    ((Token.identityOf? (← issuedToken "unnamed" 1700000000)).isNone &&
+     (Token.identityOf? (← issuedToken "orch:unnamed" 1700000000 (issuedBy := some "orch"))).isNone)
+  check "an issuer's token with a bearer named has one"
+    (Token.identityOf? (← issuedToken "orch:job-7" 1700000000 (issuedBy := some "orch"))).isSome
   check "a token without a bearer has no identity"
     (Token.identityOf? (← IO.ofExcept ((Biscuit.create (fixedKey 7) (fixedKey 9)
       (← IO.ofExcept ((LeanBiscuit.Token.BlockBuilder.code {} "grant(\"local\");").mapError (·.toString)))).mapError
@@ -371,6 +377,84 @@ def revokedHoldTests (ctx : Proxy.Context) (key : Key) (port : Nat) (seen : IO.R
   checkEq "and says so" (hx.result.bind (·.error)) (some Approval.tokenExpired)
   checkEq "none of these reached the origin"
     ((← seen.get).filter (·.startsWith "POST /send")).length sendsBefore
+
+/-- Tokens an issuer minted without naming the bearer are two principals, not one identity: they
+neither see nor withdraw each other's held requests.  Two named alike are one, and see each
+other's — but not what the origin sent back.  And a withdrawal of a dead token's request is
+audited once, however many look at it at the same time. -/
+def issuerIdentityTests (ctx : Proxy.Context) (port : Nat) : IO Unit := do
+  group "approvals: identities of tokens an issuer minted"
+  let now ← Store.now
+  let input ← IO.mkRef ByteArray.empty
+  let api (t : Biscuit) (method path : String) : IO String := do
+    let out ← IO.mkRef ByteArray.empty
+    Proxy.handleApprovalApi ctx (Net.Stream.ofBuffers input out) method path t
+    return Kleis.Bytes.toStringLossy (← out.get)
+  let has (s part : String) : Bool := (s.splitOn part).length > 1
+  let status (id : String) : IO (Option String) := return (← Approval.load? id).map (·.status.name)
+
+  -- Two jobs, each minted a token by the same issuer, alike, the bearer left out.
+  let jobA ← issuedToken "orch:unnamed" (now - 30) (issuedBy := some "orch")
+  let jobB ← issuedToken "orch:unnamed" now (issuedBy := some "orch")
+  let some idA := approvalIdOf (← through ctx jobA port "/send" "{\"to\": [\"a@example.org\"]}")
+    | check "job A's request is held" false
+  checkEq "it is filed under no identity" ((← Approval.load? idA).bind (·.identity)) none
+  check "job B does not list it" (!has (← api jobB "GET" "/.kleis/v1/approvals") idA)
+  check "nor reads it" (has (← api jobB "GET" s!"/.kleis/v1/approvals/{idA}") "no such approval")
+  check "nor withdraws it" (has (← api jobB "DELETE" s!"/.kleis/v1/approvals/{idA}") "no such approval")
+  checkEq "which leaves it pending" (← status idA) (some "pending")
+  let some idB := approvalIdOf (← through ctx jobB port "/send" "{\"to\": [\"b@example.org\"]}")
+    | check "job B's request is held" false
+  check "and job A gets none of job B's"
+    (has (← api jobA "GET" s!"/.kleis/v1/approvals/{idB}") "no such approval" &&
+     !has (← api jobA "GET" "/.kleis/v1/approvals") idB &&
+     has (← api jobA "DELETE" s!"/.kleis/v1/approvals/{idB}") "no such approval")
+  check "while each still has its own" ((← api jobA "GET" s!"/.kleis/v1/approvals/{idA}").startsWith "HTTP/1.1 200")
+
+  -- The issuer named the bearer: a rotated token of that bearer sees the earlier one's.
+  let first ← issuedToken "orch:job-7" (now - 30) (issuedBy := some "orch")
+  let second ← issuedToken "orch:job-7" now (issuedBy := some "orch")
+  let some idN := approvalIdOf (← through ctx first port "/send" "{\"to\": [\"n@example.org\"]}")
+    | check "a named bearer's request is held" false
+  check "the same named bearer's next token lists it"
+    (has (← api second "GET" "/.kleis/v1/approvals") idN)
+  -- Say it was sent: the token that made it reads what came back, the next token only the status.
+  let _ ← Approval.transition idN fun h => .ok { h with
+    status := .executed, result := some { status := some 201, body := "secret-body".toUTF8
+                                          headers := #[("x-secret", "s3")] } }
+  let own ← api first "GET" s!"/.kleis/v1/approvals/{idN}"
+  check "the token that made it reads what came back" (has own "secret-body" && has own "x-secret")
+  let other ← api second "GET" s!"/.kleis/v1/approvals/{idN}"
+  check "the next token reads where it stands" (other.startsWith "HTTP/1.1 200" && has other "\"executed\"")
+  check "and the origin's status" (has other "201")
+  check "but not what the origin sent back" (!has other "secret-body" && !has other "x-secret")
+  let listed ← api second "GET" "/.kleis/v1/approvals"
+  check "nor does its list" (has listed idN && !has listed "secret-body" && !has listed "x-secret")
+  let some idW := approvalIdOf (← through ctx first port "/send" "{\"to\": [\"w@example.org\"]}")
+    | check "another is held" false
+  check "and the next token may withdraw one"
+    ((← api second "DELETE" s!"/.kleis/v1/approvals/{idW}").startsWith "HTTP/1.1 200")
+  checkEq "which is then withdrawn" (← status idW) (some "withdrawn")
+
+  -- Revoked, and looked at from everywhere at once: withdrawn, and audited, once.
+  let some idV := approvalIdOf (← through ctx second port "/send" "{\"to\": [\"v@example.org\"]}")
+    | check "a request of the next token is held" false
+  let some hv ← Approval.load? idV | check "stored" false
+  ctx.revocations.set { ids := hv.revocationIds }
+  let tasks ← (List.range 6).mapM fun i => IO.asTask (prio := .dedicated) do
+    match i % 3 with
+    | 0 => Proxy.voidDeadApprovals ctx (← Approval.listMeta) (← Store.now)
+    | 1 => discard (Proxy.current ctx idV)
+    | _ => discard (Proxy.voidIfDead ctx idV (← Store.now))
+  for t in tasks do discard (IO.wait t)
+  Proxy.voidDeadApprovals ctx (← Approval.listMeta) (← Store.now)
+  discard (Proxy.current ctx idV)
+  ctx.revocations.set { ids := [] }
+  checkEq "the revoked token's request is withdrawn" (← status idV) (some "withdrawn")
+  let log := (← Store.read? (← Dirs.auditLog)).getD ""
+  let entries := (log.splitOn "\n").filter fun l =>
+    has l s!"\"id\": \"{idV}\"" && has l "\"event\": \"withdrawn\""
+  checkEq "and that is audited exactly once" entries.length 1
 
 /-- A held request is decided again when approved: a grant changed since to refuse it, and it
 is not sent. -/
@@ -772,6 +856,7 @@ spec plain
 
     redecidedTests ctx key port seen token
     revokedHoldTests ctx key port seen
+    issuerIdentityTests ctx port
 
     -- The audit log has the story.
     let log := (← Store.read? (← Dirs.auditLog)).getD ""

@@ -216,7 +216,8 @@ halfway through editing — is reported and the configuration already loaded is
 kept: a daemon that stopped serving because of a typo would be worse than one
 that serves the last configuration that loaded.
 
-`onRevocations` runs after the revocation list changed and was read again: the daemon withdraws
+`onRevocations` runs after the revocation list changed and was read again — not when it did not
+load: the daemon withdraws
 the held requests of the tokens just revoked there (`Proxy.voidDeadApprovals`). -/
 partial def Context.watch (ctx : Context) (log : String → IO Unit)
     (intervalMs : UInt32 := 3000) (onRevocations : IO Unit := pure ()) : IO Unit := do
@@ -235,23 +236,30 @@ partial def Context.watch (ctx : Context) (log : String → IO Unit)
   let rec loop (last : List (String × String) × List (String × String)) : IO Unit := do
     IO.sleep intervalMs
     let now ← try snapshot catch _ => pure last
+    -- Whether the revocation list changed and was read again: only then are there newly revoked
+    -- tokens to withdraw the held requests of.  When it did not load, nothing new is known to be
+    -- revoked; `Proxy.current` still withdraws such a request the first time it is looked at.
+    let mut reloaded := false
     if now.1 != last.1 then
       try
         ctx.reload
         log "kleis: configuration changed; reloaded"
+        reloaded := true
       catch e =>
         log s!"kleis: configuration changed but did not load, keeping the previous one: {e}"
         -- Revocations do not depend on the rest loading.
         try
           let disk ← Token.loadRevocations
           ctx.revocations.modify fun r => { r with ids := disk.ids ++ r.ids.filter (!disk.ids.contains ·) }
+          reloaded := true
         catch _ => pure ()
     else if now.2 != last.2 then
       try
         let disk ← Token.loadRevocations
         ctx.revocations.modify fun r => { r with ids := disk.ids ++ r.ids.filter (!disk.ids.contains ·) }
+        reloaded := true
       catch e => log s!"kleis: the revocation list did not load: {e}"
-    if now.2 != last.2 then
+    if reloaded && now.2 != last.2 then
       try onRevocations catch e => log s!"kleis: after the revocation list changed: {e}"
     loop now
   loop (← snapshot)

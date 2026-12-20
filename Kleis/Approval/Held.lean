@@ -156,6 +156,13 @@ tokens of the same identity — the same bearer's token issued alike, before or 
 def Caller.sees (c : Caller) (revocationIds : List String) (identity : Option String) : Bool :=
   holds revocationIds c.revocationIds || (identity.isSome && identity == c.identity)
 
+/-- Whether a caller is the token that made a request with these revocation ids, or an
+attenuation of it (`holds`) — not only of the same identity.  Only such a caller is shown what
+the origin sent back (`Held.statusJson`): the identity is the bearer's name, and a name is only as distinct
+as whoever issued it kept it. -/
+def Caller.holdsDirectly (c : Caller) (revocationIds : List String) : Bool :=
+  holds revocationIds c.revocationIds
+
 /-- Whether a caller may see and withdraw this request (`Caller.sees`). -/
 def Held.ownedBy (h : Held) (c : Caller) : Bool := c.sees h.revocationIds h.identity
 
@@ -265,15 +272,17 @@ def Held.ofJson (j : Json) : Except String Held := do
          identity := j.str? "identity" }
 
 /-- What the bearer is told when polling: where it stands and, once sent, what came back —
-never the token, nor the request it already has. -/
-def Held.statusJson (h : Held) (pollUrl pageUrl : String) : Json :=
+never the token, nor the request it already has.  Without `withResult` (a caller that sees the
+request only by its identity, not as `Caller.holdsDirectly`), what the origin sent back is left
+out — its headers and body — and only the result's status and error are told. -/
+def Held.statusJson (h : Held) (pollUrl pageUrl : String) (withResult : Bool := true) : Json :=
   .obj [("id", .str h.id), ("status", .str h.status.name),
         ("created", .num (toString h.created)), ("expires", .num (toString h.expires)),
         ("method", .str h.request.method), ("url", .str h.request.url),
         ("digest", .str h.digest), ("grant", .str h.grant),
         ("decided_by", strOpt h.decidedBy), ("decided_at", numOpt h.decidedAt),
         ("poll", .str pollUrl), ("approval_page", .str pageUrl),
-        ("result", match h.result with | some r => r.toJson | none => .null)]
+        ("result", match h.result with | some r => r.toJson withResult | none => .null)]
 
 /-! ## What the approver reads
 

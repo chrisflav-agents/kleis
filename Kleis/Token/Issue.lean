@@ -352,15 +352,29 @@ private def blockChecks (token : Biscuit) (b : Block) : List Builder.Check :=
 def expiryOf? (token : Biscuit) : Option Nat :=
   ((token.blocks.flatMap (blockChecks token)).filterMap expiryOfCheck?).min?
 
+/-- Whether a bearer name is one kleis fills in when nobody named the bearer: `unnamed`
+(`kleis token issue`) or `<issuer>:unnamed` (`/.kleis/v1/tokens`, `/.kleis/v1/derive`).  Such a
+name says nothing about who holds the token — an issuer that mints one per job without naming
+the bearer gives every job the same one — so it is never an identity (`identityOf?`).  A bearer
+spelled this way on purpose is treated the same. -/
+def defaultBearer (bearer : String) : Bool :=
+  bearer == "unnamed" || bearer.endsWith ":unnamed"
+
 /-- Who a token is, as far as kleis can tell, as a hex SHA-256: its authority block — every
 fact (the bearer, the grants, the specs, `issuer`, `issued_by`, and every fact an issuer stated),
 every rule and every check but the expiry.  Two tokens issued alike, at different times, are
 the same identity: what one may do, the other may do.  Blocks appended after the authority are
-not part of it, so a token and its attenuations share it.  `none` for a token that names no
-bearer. -/
+not part of it, so a token and its attenuations share it.
+
+The identity stands for one principal only because the bearer was named: whoever issues tokens
+gives each principal a bearer of its own, and two tokens with the same bearer, grants and facts
+are that principal's token rotated.  So it is `none` for a token that names no bearer, or whose
+bearer is the default (`defaultBearer`) — two jobs whose issuer left the bearer out are two
+principals, not one. -/
 def identityOf? (token : Biscuit) : Option String := do
   let authority ← token.blocks.head?
-  let _ ← bearerOf? token
+  let bearer ← bearerOf? token
+  if defaultBearer bearer then none
   let facts := authority.facts.map fun f =>
     reprStr (Builder.Predicate.convertFrom token.symbols f.predicate).toOption
   let rules := authority.rules.map fun r =>

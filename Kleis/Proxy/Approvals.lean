@@ -256,7 +256,9 @@ def callerOf (token : Biscuit) : Approval.Caller :=
 /-- `GET` and `DELETE` under `/.kleis/v1/approvals`, for the bearer: only its own requests —
 those held for this token or for one it was attenuated from, and, for an unattenuated token,
 those any unattenuated token of the same identity made, such as the one it replaced
-(`Held.ownedBy`). -/
+(`Held.ownedBy`).  What the origin sent back is shown only to the token that made the request
+or an attenuation of it (`Caller.holdsDirectly`); one of the same identity is told where it
+stands, not the headers and body. -/
 def handleApprovalApi (ctx : Context) (client : Net.Stream) (method path : String)
     (token : Biscuit) : IO Unit := do
   let mine := callerOf token
@@ -268,14 +270,16 @@ def handleApprovalApi (ctx : Context) (client : Net.Stream) (method path : Strin
     for m in ← Approval.listMeta do
       if mine.sees m.revocationIds m.identity then
         if let some h ← current ctx m.id then
-          out := out.push (h.statusJson (approvalPoll ctx h.id) (approvalPage ctx h.id))
+          out := out.push (h.statusJson (approvalPoll ctx h.id) (approvalPage ctx h.id)
+            (mine.holdsDirectly h.revocationIds))
     return ← json client 200 (.obj [("approvals", .arr out.toList)])
   let some h ← current ctx id
     | return ← json client 404 (.obj [("error", .str "no such approval")])
   if !h.ownedBy mine then
     return ← json client 404 (.obj [("error", .str "no such approval")])
+  let withResult := mine.holdsDirectly h.revocationIds
   match method with
-  | "GET" => json client 200 (h.statusJson (approvalPoll ctx h.id) (approvalPage ctx h.id))
+  | "GET" => json client 200 (h.statusJson (approvalPoll ctx h.id) (approvalPage ctx h.id) withResult)
   | "DELETE" =>
     match ← Approval.transition id (fun h =>
         if h.status == .pending then .ok { h with status := .withdrawn }
@@ -283,7 +287,7 @@ def handleApprovalApi (ctx : Context) (client : Net.Stream) (method path : Strin
     | some (.ok h) =>
       if ctx.config.audit then
         ctx.audit.append (approvalAudit h (← Store.now) "withdrawn" "withdrawn by the bearer")
-      json client 200 (h.statusJson (approvalPoll ctx h.id) (approvalPage ctx h.id))
+      json client 200 (h.statusJson (approvalPoll ctx h.id) (approvalPage ctx h.id) withResult)
     | some (.error e) => json client 409 (.obj [("error", .str e)])
     | none => json client 404 (.obj [("error", .str "no such approval")])
   | _ => json client 405 (.obj [("error", .str "GET or DELETE")])
