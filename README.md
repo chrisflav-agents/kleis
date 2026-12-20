@@ -281,6 +281,23 @@ Passthrough reaches public addresses on port 443 only, unless `passthrough_ports
 and `passthrough_internal` say otherwise; a credential goes out over https only,
 unless its manifest sets `allow_plaintext` (for a local test origin).
 
+A connection, the client's or the one to an origin, on which no byte has been read
+or written for `[limits] idle_timeout_seconds` (300 by default) is closed.  Without
+this limit, a peer that has gone silent would keep a thread and two descriptors for
+as long as kleisd runs.  The timeout counts silence, not total time, so a long
+download or a steady stream is never cut off.  What it does close is any proxied
+response or tunnel that sends nothing for that long: a server-sent-event stream
+quieter than the timeout, or an API call whose origin takes longer than that before
+its first byte.  Raise the value for such a service, or set it to 0 to turn the
+timeout off.  Each idle close is logged as
+`kleis: <peer>: closed after <n> s without a byte read or written`, and a request it
+cuts short is audited as an upstream failure with that reason.
+
+```toml
+[limits]
+idle_timeout_seconds = 900
+```
+
 ## Licence
 
 Apache 2.0. See [LICENSE](LICENSE).

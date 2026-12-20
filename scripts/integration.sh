@@ -282,6 +282,28 @@ check $? "push to dev/feature succeeds" "$(cat "$WORK/push-dev.log")"
 # clone of it would check out an empty tree.
 git -C "$WORK/repos/demo.git" symbolic-ref HEAD refs/heads/dev/feature
 
+# A pack larger than `http.postBuffer` (1 MiB by default, left alone here): git first
+# sends a probe whose whole body is a flush packet, then the request chunked.  Random
+# bytes, so that compression cannot bring the pack under the buffer.
+git checkout --quiet -b dev/large
+head -c 3145728 /dev/urandom > large.bin
+git add large.bin
+git commit --quiet -m "large"
+GIT_TRACE_CURL="$WORK/push-large.trace" GIT_TRACE_CURL_NO_DATA=1 \
+  git push origin dev/large > "$WORK/push-large.log" 2>&1
+check $? "a push larger than http.postBuffer succeeds" "$(tail -5 "$WORK/push-large.log")"
+grep -qi 'transfer-encoding: chunked' "$WORK/push-large.trace"
+check $? "and git sent it chunked, after its probe"
+[ "$(git -C "$WORK/repos/demo.git" rev-parse refs/heads/dev/large)" = "$(git rev-parse HEAD)" ]
+check $? "and the large commit landed"
+# The probe passes, but the chunked pack behind it is decided like any other push.
+git push origin dev/large:refs/heads/large > "$WORK/push-large-main.log" 2>&1
+if [ $? -ne 0 ]; then ok "a large push to a ref outside dev/ is refused"
+else bad "a large push to a ref outside dev/ is refused" "it succeeded"; fi
+grep -q '403' "$WORK/push-large-main.log"
+check $? "and refused by the proxy" "$(tail -3 "$WORK/push-large-main.log")"
+git checkout --quiet dev/feature
+
 git branch -M main
 git push origin main > "$WORK/push-main.log" 2>&1
 if [ $? -ne 0 ]; then ok "push to main is refused"; else bad "push to main is refused" "it succeeded"; fi

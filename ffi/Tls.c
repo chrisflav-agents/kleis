@@ -202,6 +202,11 @@ LEAN_EXPORT lean_obj_res kleis_tls_conn_new(b_lean_obj_arg ctx_obj,
     }
     /* SSL_set_bio takes ownership of both. */
     SSL_set_bio(c->ssl, c->rbio, c->wbio);
+    /* A write OpenSSL could not finish is retried with the same bytes in a newly
+     * built ByteArray (TlsStream slices each attempt afresh), so at another address;
+     * without this mode OpenSSL takes that for a different write and fails with
+     * "bad write retry". */
+    SSL_set_mode(c->ssl, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 
     const char *host = lean_string_cstr(hostname);
     if (is_server) {
@@ -314,6 +319,15 @@ LEAN_EXPORT lean_obj_res kleis_tls_read(b_lean_obj_arg conn_obj,
         err == SSL_ERROR_ZERO_RETURN)
         return lean_io_result_mk_ok(mk_bytes(NULL, 0));
     return lean_io_result_mk_ok(mk_bytes(NULL, 0));
+}
+
+/* Does the session accept a retried write from a buffer that has moved? */
+LEAN_EXPORT lean_obj_res kleis_tls_accepts_moving_write(b_lean_obj_arg conn_obj,
+                                                       lean_obj_arg w) {
+    (void)w;
+    kleis_conn *c = (kleis_conn *)lean_get_external_data(conn_obj);
+    long mode = SSL_get_mode(c->ssl);
+    return lean_io_result_mk_ok(lean_box((mode & SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER) ? 1 : 0));
 }
 
 /* Has the peer sent close_notify? */
