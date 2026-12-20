@@ -440,6 +440,27 @@ def purgeApprovals (ctx : Context) (metas : List Approval.Meta) (now : Nat) : IO
       let was := if h.status == .pending then "expired" else h.status.name
       ctx.audit.append (approvalAudit h now "purged" s!"deleted, {was}, after the retention period")
 
+/-- Withdraw a held request whose token is dead — revoked, or past its own expiry — if it is
+pending (`Approval.voidIfDead`), and audit that once.  The record as it now stands. -/
+def voidIfDead (ctx : Context) (id : String) (now : Nat) : IO (Option Approval.Held) := do
+  match ← Approval.voidIfDead id (← ctx.revocations.get).ids now with
+  | none => return none
+  | some (h, justVoided) =>
+    if justVoided && ctx.config.audit then
+      ctx.audit.append (approvalAudit h now "withdrawn"
+        s!"withdrawn: {(h.result.bind (·.error)).getD "its token is no longer valid"}")
+    return some h
+
+/-- Withdraw every pending held request whose token is dead (`voidIfDead`): run when tokens are
+revoked, so that nothing waits — or is shown to an approver as waiting — for a decision that
+could never send it.  Reading a record does the same for that record (`Proxy.current`), so one
+this misses is withdrawn the first time anything looks at it. -/
+def voidDeadApprovals (ctx : Context) (metas : List Approval.Meta) (now : Nat) : IO Unit := do
+  let revoked := (← ctx.revocations.get).ids
+  for m in metas do
+    if m.status == .pending && now < m.expires && (m.deadToken? revoked now).isSome then
+      try discard (voidIfDead ctx m.id now) catch _ => pure ()
+
 /-- Hold a request an `approve` policy matched: read the rest of its body, keep it whole with
 the token that made it, tell somebody, and tell the bearer.  Nothing is sent upstream.
 
@@ -468,6 +489,7 @@ def hold (ctx : Context) (job : Job) (requestId : String) (now : Nat) (request :
   -- their bodies large.
   let metas ← Approval.listMeta
   purgeApprovals ctx metas now
+  voidDeadApprovals ctx metas now
   let existing ← match metas.find? fun m =>
       m.waiting now && Approval.holds m.revocationIds revocationIds && m.digest == digest with
     | some m => Approval.load? m.id
@@ -488,7 +510,8 @@ def hold (ctx : Context) (job : Job) (requestId : String) (now : Nat) (request :
     policy := pending.policy, credential := pending.credential
     token := Token.print job.token, revocationIds
     bearer := (Token.bearerOf? job.token).getD "", clientIp := job.clientIp
-    request := full, digest }
+    request := full, digest
+    tokenExpires := Token.expiryOf? job.token, identity := Token.identityOf? job.token }
   if !(← Approval.createWithin held now ctx.config.approvals.maxPending) then
     let e := s!"held for approval, but {ctx.config.approvals.maxPending} requests of this \
       token's already wait for a decision; withdraw one, or wait for them to be decided"

@@ -230,8 +230,9 @@ def execute (ctx : Context) (h : Approval.Held) (confirmed : Approval.Confirmed)
 
 /-! ## The bearer's side -/
 
-/-- A record as it stands now: a pending one whose time has passed is marked expired, and that
-audited, on the first look after it passed. -/
+/-- A record as it stands now: a pending one whose time has passed is marked expired, and one
+whose token is revoked or past its own expiry is withdrawn (`voidIfDead`), each audited, on the
+first look after it happened. -/
 def current (ctx : Context) (id : String) : IO (Option Approval.Held) := do
   let now ← Store.now
   match ← Approval.expireIfDue id now with
@@ -239,24 +240,33 @@ def current (ctx : Context) (id : String) : IO (Option Approval.Held) := do
   | some (h, justExpired) =>
     if justExpired && ctx.config.audit then
       ctx.audit.append (approvalAudit h now "expired" "nobody decided before it expired")
-    return some h
+    if h.status != .pending then return some h
+    return (← voidIfDead ctx id now).getD h
 
 /-- Answer with JSON. -/
 private def json (client : Net.Stream) (status : Nat) (body : Json) : IO Unit :=
   client.write (Http.simpleResponse status "application/json" (Json.render body ++ "\n"))
 
-/-- `GET` and `DELETE` under `/.kleis/v1/approvals`, for the bearer: only its own requests,
-those held for this token or for one it was attenuated from (`Held.ownedBy`). -/
+/-- Who a token is, asking about held requests (`Approval.Caller`): its revocation ids, and its
+identity if it is unattenuated. -/
+def callerOf (token : Biscuit) : Approval.Caller :=
+  let ids := (Biscuit.revocationIdentifiers token).map Bytes.toHex
+  { revocationIds := ids, identity := if ids.length == 1 then Token.identityOf? token else none }
+
+/-- `GET` and `DELETE` under `/.kleis/v1/approvals`, for the bearer: only its own requests —
+those held for this token or for one it was attenuated from, and, for an unattenuated token,
+those held for any token of the same identity, such as the one it replaced
+(`Held.ownedBy`). -/
 def handleApprovalApi (ctx : Context) (client : Net.Stream) (method path : String)
     (token : Biscuit) : IO Unit := do
-  let mine := (Biscuit.revocationIdentifiers token).map Bytes.toHex
+  let mine := callerOf token
   let rest := Str.stripPrefix path "/.kleis/v1/approvals"
   let id := Str.stripPrefix rest "/"
   if rest.isEmpty || rest == "/" then
     if method != "GET" then return ← json client 405 (.obj [("error", .str "GET only")])
     let mut out : Array Json := #[]
     for m in ← Approval.listMeta do
-      if Approval.holds m.revocationIds mine then
+      if mine.sees m.revocationIds m.identity then
         if let some h ← current ctx m.id then
           out := out.push (h.statusJson (approvalPoll ctx h.id) (approvalPage ctx h.id))
     return ← json client 200 (.obj [("approvals", .arr out.toList)])
@@ -346,7 +356,10 @@ def decide (ctx : Context) (id : String) (body : Json) (clientIp : String) :
     | .error e => return (400, .obj [("error", .str e)])
   let some h ← current ctx id | return (404, .obj [("error", .str "no such approval")])
   if h.status != .pending then
-    return (409, .obj [("error", .str s!"this request is {h.status.name}, not pending"),
+    let why := match h.status, h.result.bind (·.error) with
+      | .withdrawn, some e => s!": {e}"
+      | _, _ => ""
+    return (409, .obj [("error", .str s!"this request is {h.status.name}, not pending{why}"),
                        ("status", .str h.status.name)])
   let some requestDigest := Bytes.ofHex? h.digest
     | return (500, .obj [("error", .str "the stored digest does not read")])

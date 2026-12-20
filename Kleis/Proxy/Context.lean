@@ -214,9 +214,12 @@ until somebody restarted it, which is the opposite of what revoking is for.  So
 the daemon looks every few seconds.  A reload that fails — a grant somebody is
 halfway through editing — is reported and the configuration already loaded is
 kept: a daemon that stopped serving because of a typo would be worse than one
-that serves the last configuration that loaded. -/
+that serves the last configuration that loaded.
+
+`onRevocations` runs after the revocation list changed and was read again: the daemon withdraws
+the held requests of the tokens just revoked there (`Proxy.voidDeadApprovals`). -/
 partial def Context.watch (ctx : Context) (log : String → IO Unit)
-    (intervalMs : UInt32 := 3000) : IO Unit := do
+    (intervalMs : UInt32 := 3000) (onRevocations : IO Unit := pure ()) : IO Unit := do
   -- Two snapshots, because a revocation is far more frequent than an edit and
   -- should not cost the credential cache: an orchestrator revoking a token at
   -- the end of every job would otherwise have every installation token
@@ -248,6 +251,8 @@ partial def Context.watch (ctx : Context) (log : String → IO Unit)
         let disk ← Token.loadRevocations
         ctx.revocations.modify fun r => { r with ids := disk.ids ++ r.ids.filter (!disk.ids.contains ·) }
       catch e => log s!"kleis: the revocation list did not load: {e}"
+    if now.2 != last.2 then
+      try onRevocations catch e => log s!"kleis: after the revocation list changed: {e}"
     loop now
   loop (← snapshot)
 

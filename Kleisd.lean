@@ -54,6 +54,8 @@ def main (argv : List String) : IO UInt32 := do
     for id in ← Approval.recoverInterrupted do
       Proxy.log s!"kleisd: approval {id} was being sent when kleisd stopped; marked failed"
     Proxy.purgeApprovals ctx (← Approval.listMeta) (← Store.now)
+    -- Nor does one whose token was revoked while it was down wait for a decision.
+    Proxy.voidDeadApprovals ctx (← Approval.listMeta) (← Store.now)
     Proxy.serve ctx
     return 0
   catch e => fail (toString e)

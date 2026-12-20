@@ -179,7 +179,12 @@ def approvalPageHtml (config : Config) (h : Approval.Held) (approvers : List App
       ("approve", .str (Base64.encodeUrl (Approval.challenge h.id .approve digest))),
       ("deny", .str (Base64.encodeUrl (Approval.challenge h.id .deny digest)))])]
   let actions :=
-    if !pending then s!"<p>This request is <span class=\"state\">{h.status.name}</span>; there is nothing to decide.</p>"
+    if !pending then
+      -- Withdrawn because its token is dead: the reason (`Approval.tokenRevoked`) is said.
+      let why := match h.status, h.result.bind (·.error) with
+        | .withdrawn, some e => s!": {htmlEscape e}"
+        | _, _ => ""
+      s!"<p>This request is <span class=\"state\">{h.status.name}</span>{why}; there is nothing to decide.</p>"
     else if approvers.isEmpty then
       "<p><strong>No key is enrolled to approve.</strong> Run <code>kleis approver enrol --name …</code> \
       on the daemon's host and open the link it prints.</p>"
