@@ -102,6 +102,7 @@ def wireTests : IO Unit := do
   match Wire.gitReceivePackDecoder.step (Bytes.ofString "0000") true with
   | .done v consumed => do
     checkEq "git's probe decodes as a probe" (bool? v ["probe"]) (some true)
+    checkEq "of a receive-pack" (str? v ["kind"]) (some "receive-pack")
     checkEq "that updates no ref" (at? v ["updates", "0"]).isNone true
     checkEq "and is consumed whole" consumed 4
   | _ => check "git's probe decodes" false
@@ -117,14 +118,20 @@ def wireTests : IO Unit := do
   | _ => check "a push decodes" false
 
   group "git upload-pack"
+  -- Named like a fetch, so that a grant keyed on the kind lets a large fetch's probe through.
   match Wire.gitUploadPackDecoder.step (Bytes.ofString "0000") true with
-  | .done v _ => checkEq "git's probe decodes as a probe" (bool? v ["probe"]) (some true)
+  | .done v consumed => do
+    checkEq "git's probe decodes as a probe" (bool? v ["probe"]) (some true)
+    checkEq "of an upload-pack" (str? v ["kind"]) (some "upload-pack")
+    checkEq "that wants nothing" (at? v ["wants", "0"]).isNone true
+    checkEq "and is consumed whole" consumed 4
   | _ => check "git's probe of upload-pack decodes" false
   let fetch := pkt s!"want {oidA} multi_ack\n" ++ pkt s!"want {oidB}\n" ++ "0000"
     ++ pkt s!"have {oidA}\n" ++ pkt "done\n"
   match Wire.gitUploadPackDecoder.step (Bytes.ofString fetch) true with
   | .done v _ => do
     checkEq "kind" (str? v ["kind"]) (some "upload-pack")
+    checkEq "a real fetch is not a probe" (bool? v ["probe"]) (some false)
     checkEq "first want" (str? v ["wants", "0"]) (some oidA)
     checkEq "second want" (str? v ["wants", "1"]) (some oidB)
   | _ => check "a fetch decodes" false
@@ -135,6 +142,7 @@ def wireTests : IO Unit := do
   | .done v _ => do
     checkEq "protocol v2 kind" (str? v ["kind"]) (some "v2")
     checkEq "v2 command" (str? v ["command"]) (some "fetch")
+    checkEq "a v2 request is not a probe" (bool? v ["probe"]) (some false)
   | _ => check "a v2 request decodes" false
 
   match Wire.gitReceivePackDecoder.step (Bytes.ofString "not pkt-lines at all") true with

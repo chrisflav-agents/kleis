@@ -263,6 +263,16 @@ stdout — pays a process per request, so it is for the long tail) and `opaque`,
 which yields no body facts and therefore, given the `deny` preamble, no
 authority to do anything body-dependent.
 
+The git decoders describe a request by its `kind`: `git-receive-pack` reports
+`receive-pack` with `updates`, `update_count`, `capabilities` and `signed`;
+`git-upload-pack` reports `upload-pack` (protocol v0) with `wants`, `want_count`,
+`haves`, `capabilities` and `done`, or `v2` with `command`, `args`, `wants` and
+`ref_prefixes`. Both report `probe`: `true` only for the body git sends alone,
+a single flush packet, before a request larger than `http.postBuffer`, which
+keeps the `kind` of the request it announces and carries no updates or wants,
+so a grant keyed on the kind passes the probe of a large push or fetch as it
+would the request itself.
+
 ### 3.4 Routes — where new terms are minted
 
 Datalog can filter but it cannot *compute a new term in a rule head*: externs

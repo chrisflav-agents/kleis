@@ -54,12 +54,20 @@ done
 cat > "$KLEIS_HOME/config/config.toml" <<EOF
 listen = "127.0.0.1:$KLEIS_PORT"
 mode = "rewrite"
+
+# The large fetch below: the smaller of this and the manifest's limit applies.
+[limits]
+max_decode_prefix = 262144
 EOF
 
 cat > "$KLEIS_HOME/config/services/demo.toml" <<'EOF'
 name  = "demo"
 hosts = ["127.0.0.1"]
 modes = ["rewrite"]
+# A fetch of many refs names each of them: a request of some 70 KiB and a few
+# thousand facts (the large fetch below).
+max_body_facts    = 8192
+max_decode_prefix = 262144
 
 datalog = '''
 ref_update($ref) <-
@@ -81,6 +89,10 @@ template = "Bearer {{secret}}"
 [[decoder]]
 media   = ["application/x-git-receive-pack-request"]
 decoder = "git-receive-pack"
+
+[[decoder]]
+media   = ["application/x-git-upload-pack-request"]
+decoder = "git-upload-pack"
 
 [[route]]
 match = "POST 127.0.0.1 /{repo%.git}/git-receive-pack"
@@ -134,7 +146,9 @@ max_lifetime = "1h"
 datalog = '''
 allowed_operation("discover") <-
   operation("discover"), discover_service("git-upload-pack");
-allowed_operation("fetch") <- operation("fetch");
+// Keyed on what the decoder says the body is: a probe must read as the fetch it announces.
+allowed_operation("fetch") <-
+  operation("fetch"), body(["kind"], $k), ["upload-pack", "v2"].contains($k);
 check if allowed_operation($x);
 allow if grant("read-only");
 '''
@@ -344,6 +358,23 @@ if [ $? -ne 0 ]; then ok "and the same token cannot push"; else bad "and the sam
 grep -q '403' "$WORK/readpush.log"
 check $? "refused by the proxy rather than locally" "$(cat "$WORK/readpush.log")"
 enter "$ROOT"
+
+# A fetch request larger than `http.postBuffer` is probed like a large push.  git
+# will not set the buffer below 64 KiB; 1400 refs, each wanted, make a request of
+# some 70 KiB.
+git init --quiet --bare "$WORK/repos/many.git"
+for i in $(seq 1400); do
+  printf 'commit refs/heads/b%s\ncommitter t <t@test> %s +0000\ndata 0\n\n' "$i" "$i"
+done | git -C "$WORK/repos/many.git" fast-import --quiet
+rm -rf "$WORK/manyclone"
+GIT_TRACE_CURL="$WORK/fetch-large.trace" GIT_TRACE_CURL_NO_DATA=1 \
+  git -c http.postBuffer=65536 clone --quiet --mirror \
+  "http://127.0.0.1:$ORIGIN_PORT/many.git" "$WORK/manyclone" > "$WORK/fetch-large.log" 2>&1
+check $? "a fetch larger than http.postBuffer succeeds" "$(tail -5 "$WORK/fetch-large.log")"
+grep -qi 'transfer-encoding: chunked' "$WORK/fetch-large.trace"
+check $? "and git sent it chunked, after its probe"
+[ "$(git -C "$WORK/manyclone" for-each-ref refs/heads | wc -l)" -eq 1400 ]
+check $? "and every ref arrived"
 
 # ...while the push token cannot clone, which is the other half of the split.
 git config --global --unset-all http.extraHeader
