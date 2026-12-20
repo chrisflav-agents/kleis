@@ -371,6 +371,13 @@ def identityOf? (token : Biscuit) : Option String := do
       | none => true)
   pure (Bytes.toHex (Sha256.hash (Bytes.ofString (reprStr (facts, rules, checks.map reprStr)))))
 
+/-- A token's identity (`identityOf?`) when it is unattenuated — its authority block and nothing
+after it — and `none` otherwise.  What a held request is filed under for its identity, and what a
+caller asks with: a token derived from another (`/.kleis/v1/derive`) is a task of its own, and
+neither its parent nor its siblings, which share the authority block, may speak for it. -/
+def ownIdentity? (token : Biscuit) : Option String :=
+  if (Biscuit.revocationIdentifiers token).length == 1 then identityOf? token else none
+
 /-- The text form of a token, as it is pasted into a proxy URL or an
 environment variable. -/
 def print (token : Biscuit) : String := Biscuit.toBase64 token

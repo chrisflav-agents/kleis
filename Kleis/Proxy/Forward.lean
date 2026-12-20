@@ -511,7 +511,7 @@ def hold (ctx : Context) (job : Job) (requestId : String) (now : Nat) (request :
     token := Token.print job.token, revocationIds
     bearer := (Token.bearerOf? job.token).getD "", clientIp := job.clientIp
     request := full, digest
-    tokenExpires := Token.expiryOf? job.token, identity := Token.identityOf? job.token }
+    tokenExpires := Token.expiryOf? job.token, identity := Token.ownIdentity? job.token }
   if !(← Approval.createWithin held now ctx.config.approvals.maxPending) then
     let e := s!"held for approval, but {ctx.config.approvals.maxPending} requests of this \
       token's already wait for a decision; withdraw one, or wait for them to be decided"

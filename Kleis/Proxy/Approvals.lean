@@ -250,12 +250,12 @@ private def json (client : Net.Stream) (status : Nat) (body : Json) : IO Unit :=
 /-- Who a token is, asking about held requests (`Approval.Caller`): its revocation ids, and its
 identity if it is unattenuated. -/
 def callerOf (token : Biscuit) : Approval.Caller :=
-  let ids := (Biscuit.revocationIdentifiers token).map Bytes.toHex
-  { revocationIds := ids, identity := if ids.length == 1 then Token.identityOf? token else none }
+  { revocationIds := (Biscuit.revocationIdentifiers token).map Bytes.toHex
+    identity := Token.ownIdentity? token }
 
 /-- `GET` and `DELETE` under `/.kleis/v1/approvals`, for the bearer: only its own requests —
 those held for this token or for one it was attenuated from, and, for an unattenuated token,
-those held for any token of the same identity, such as the one it replaced
+those any unattenuated token of the same identity made, such as the one it replaced
 (`Held.ownedBy`). -/
 def handleApprovalApi (ctx : Context) (client : Net.Stream) (method path : String)
     (token : Biscuit) : IO Unit := do

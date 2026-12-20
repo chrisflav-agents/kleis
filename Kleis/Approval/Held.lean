@@ -127,9 +127,10 @@ structure Held where
   result : Option Result := none
   /-- When the token stops working by its own expiry checks (`Token.expiryOf?`), if it says. -/
   tokenExpires : Option Nat := none
-  /-- The token's identity (`Token.identityOf?`): a digest of its authority block, the same for
-  every token issued alike.  An unattenuated token of the same identity sees this request too,
-  so that a bearer whose token was rotated still finds what its earlier token asked for. -/
+  /-- The token's identity (`Token.ownIdentity?`): a digest of its authority block, the same for
+  every token issued alike — `none` if the token was attenuated.  An unattenuated token of the
+  same identity sees this request too, so that a bearer whose token was rotated still finds what
+  its earlier token asked for. -/
   identity : Option String := none
   deriving Inhabited
 
@@ -141,16 +142,17 @@ def holds (holder caller : List String) : Bool :=
   !holder.isEmpty && holder.isPrefixOf caller
 
 /-- Who asks about a held request: a token's revocation ids, and its identity
-(`Token.identityOf?`) when it may speak for it — only when it is unattenuated, a single block.
-A token derived from another (`/.kleis/v1/derive`) shares its parent's authority block, and so
-its identity, and must still not see a sibling's requests. -/
+(`Token.ownIdentity?`) when it is unattenuated, a single block.  A token derived from another
+(`/.kleis/v1/derive`) shares its parent's authority block, and so its identity, and must still
+not see a sibling's requests, nor its parent its own: identities match only between unattenuated
+tokens. -/
 structure Caller where
   revocationIds : List String
   identity : Option String := none
 
 /-- Whether a caller may see and withdraw a request held for a token with these revocation ids
-and this identity: it is that token or an attenuation of it (`holds`), or an unattenuated token
-of the same identity — the same bearer's token issued alike, before or after. -/
+and this identity: it is that token or an attenuation of it (`holds`), or both are unattenuated
+tokens of the same identity — the same bearer's token issued alike, before or after. -/
 def Caller.sees (c : Caller) (revocationIds : List String) (identity : Option String) : Bool :=
   holds revocationIds c.revocationIds || (identity.isSome && identity == c.identity)
 

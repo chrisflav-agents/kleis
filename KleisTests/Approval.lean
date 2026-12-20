@@ -218,6 +218,178 @@ def approvalReturnTests (plain : Approval.Held) : IO Unit := do
   check "an unknown approval links back too"
     (((Proxy.notFoundPage "n" (some "https://inbox.example.org/")).splitOn "Back to inbox.example.org").length > 1)
 
+/-- With an `approve` line written as a tap posts it. -/
+private def asTap (action : String) : Json → Json
+  | .obj fs => .obj (("action", .str action) :: fs)
+  | j => j
+
+/-- A token for the local grant issued to `bearer` at `issued`, valid for `lifetime`: two issued
+alike at different times are the same identity under different revocation ids. -/
+private def issuedToken (bearer : String) (issued : Nat) (lifetime : Nat := 3600) : IO Biscuit := do
+  let (t, _) ← IO.ofExcept (Token.issue (fixedKey 7)
+    { grants := ["local"], bearer, lifetime } issued (fixedKey 9))
+  return t
+
+/-- A token's identity and expiry, read from the token itself. -/
+def tokenIdentityTests : IO Unit := do
+  group "approvals: a token's identity and expiry"
+  let a ← issuedToken "rotating" 1700000000
+  let b ← issuedToken "rotating" 1700000100
+  let c ← issuedToken "someone-else" 1700000000
+  check "two tokens issued alike are told apart by their revocation ids"
+    ((Biscuit.revocationIdentifiers a).map Bytes.toHex != (Biscuit.revocationIdentifiers b).map Bytes.toHex)
+  check "and are the same identity" (Token.identityOf? a).isSome
+  checkEq "whatever their expiry" (Token.identityOf? a) (Token.identityOf? b)
+  check "another bearer is another identity" (Token.identityOf? a != Token.identityOf? c)
+  let narrowed ← IO.ofExcept (Token.attenuate a "check if operation(\"send\");" (fixedKey 11))
+  checkEq "an attenuation keeps its parent's identity" (Token.identityOf? narrowed) (Token.identityOf? a)
+  let withChecks (checks : List Builder.Check) : IO Biscuit := do
+    let (t, _) ← IO.ofExcept (Token.issue (fixedKey 7)
+      { grants := ["local"], bearer := "rotating", lifetime := 3600, extraChecks := checks }
+      1700000000 (fixedKey 9))
+    pure t
+  let narrowedAtIssue ← withChecks [{ Token.expiryCheck 5 with kind := .all }]
+  check "a token issued with other checks is another identity"
+    (Token.identityOf? narrowedAtIssue != Token.identityOf? a)
+  checkEq "a token's expiry is read from it" (Token.expiryOf? a) (some 1700003600)
+  checkEq "the earliest of its blocks'" (Token.expiryOf? (← withChecks [Token.expiryCheck 5])) (some 5)
+  checkEq "only an unattenuated token speaks for its identity"
+    (Token.ownIdentity? narrowed, Token.ownIdentity? a) (none, Token.identityOf? a)
+  let derived ← IO.ofExcept ((Biscuit.append a (fixedKey 12)
+    { checks := [Token.expiryCheck 1700000060] }).mapError TokenError.toString)
+  checkEq "a derived token's own expiry counts" (Token.expiryOf? derived) (some 1700000060)
+  check "a token without a bearer has no identity"
+    (Token.identityOf? (← IO.ofExcept ((Biscuit.create (fixedKey 7) (fixedKey 9)
+      (← IO.ofExcept ((LeanBiscuit.Token.BlockBuilder.code {} "grant(\"local\");").mapError (·.toString)))).mapError
+      TokenError.toString))).isNone
+
+/-- A held request whose token is revoked, or past its own expiry, no longer waits; and a
+bearer whose token was replaced by another issued alike still finds, and may withdraw, what
+the earlier one asked for — but nobody else does. -/
+def revokedHoldTests (ctx : Proxy.Context) (key : Key) (port : Nat) (seen : IO.Ref (List String)) :
+    IO Unit := do
+  group "approvals: held requests of revoked tokens, and of earlier tokens"
+  let originUrl := ctx.config.approvalOrigin
+  let now ← Store.now
+  let input ← IO.mkRef ByteArray.empty
+  let api (t : Biscuit) (method path : String) : IO String := do
+    let out ← IO.mkRef ByteArray.empty
+    Proxy.handleApprovalApi ctx (Net.Stream.ofBuffers input out) method path t
+    return Kleis.Bytes.toStringLossy (← out.get)
+  let pageOf (id : String) : IO String := do
+    let out ← IO.mkRef ByteArray.empty
+    Proxy.handleApprovalUi ctx (Net.Stream.ofBuffers input out)
+      { method := "GET", target := s!"/.kleis/approve/{id}", version := "HTTP/1.1"
+        headers := #[], framing := .empty } ByteArray.empty "127.0.0.1"
+    return Kleis.Bytes.toStringLossy (← out.get)
+  let has (s part : String) : Bool := (s.splitOn part).length > 1
+  let status (id : String) : IO (Option String) := return (← Approval.load? id).map (·.status.name)
+  let sendsBefore := ((← seen.get).filter (·.startsWith "POST /send")).length
+
+  -- Revoked: the pending request is withdrawn when the revocation is seen; a decided one is not.
+  let old ← issuedToken "rotating" (now - 60)
+  let some idP := approvalIdOf (← through ctx old port "/send" "{\"to\": [\"p@example.org\"]}")
+    | check "a request of the earlier token is held" false
+  let some idQ := approvalIdOf (← through ctx old port "/send" "{\"to\": [\"q@example.org\"]}")
+    | check "and another" false
+  let some hp ← Approval.load? idP | check "it is stored" false
+  checkEq "the token's expiry is kept with it" hp.tokenExpires (some (now - 60 + 3600))
+  checkEq "and its identity" hp.identity (Token.identityOf? old)
+  let some hq ← Approval.load? idQ | check "the other is stored" false
+  let deny ← key.assert (Approval.challenge idQ .deny (Approval.digest hq.request)) originUrl "localhost"
+  let (sq, _) ← Proxy.decide ctx idQ (asTap "deny" deny) "127.0.0.1"
+  checkEq "the other is denied" sq 200
+
+  -- Rotated: a new token issued alike sees the earlier one's requests, and may withdraw them.
+  let new ← issuedToken "rotating" now
+  let some idR := approvalIdOf (← through ctx old port "/send" "{\"to\": [\"r@example.org\"]}")
+    | check "a third request of the earlier token is held" false
+  check "the new token lists the earlier one's requests"
+    (has (← api new "GET" "/.kleis/v1/approvals") idP)
+  check "and reads one" ((← api new "GET" s!"/.kleis/v1/approvals/{idP}").startsWith "HTTP/1.1 200")
+  let withdrawn ← api new "DELETE" s!"/.kleis/v1/approvals/{idR}"
+  check "and may withdraw one" (withdrawn.startsWith "HTTP/1.1 200")
+  checkEq "which is then withdrawn" (← status idR) (some "withdrawn")
+  let stranger ← issuedToken "someone-else" now
+  check "a token of another identity gets no such approval"
+    (has (← api stranger "GET" s!"/.kleis/v1/approvals/{idP}") "no such approval")
+  check "nor lists it" (!has (← api stranger "GET" "/.kleis/v1/approvals") idP)
+  check "nor withdraws it" (has (← api stranger "DELETE" s!"/.kleis/v1/approvals/{idP}") "no such approval")
+  let narrowed ← IO.ofExcept ((Biscuit.append new (fixedKey 44) {}).mapError TokenError.toString)
+  check "nor does a token derived from the new one: siblings share an identity, and stay apart"
+    ((← api narrowed "GET" s!"/.kleis/v1/approvals/{idP}").startsWith "HTTP/1.1 404")
+  let oldTask ← IO.ofExcept ((Biscuit.append old (fixedKey 45) {}).mapError TokenError.toString)
+  let some idT := approvalIdOf (← through ctx oldTask port "/send" "{\"to\": [\"t@example.org\"]}")
+    | check "a request of a token derived from the earlier one is held" false
+  check "a request a derived token made is that task's, not the new token's"
+    ((← api new "GET" s!"/.kleis/v1/approvals/{idT}").startsWith "HTTP/1.1 404")
+  checkEq "which leaves it pending" (← status idP) (some "pending")
+  check "the page offers a tap while it is pending" (has (← pageOf idP) "Approve with security key")
+
+  -- The earlier token is revoked: the daemon withdraws its pending request when it sees that.
+  ctx.revocations.set { ids := hp.revocationIds }
+  Proxy.voidDeadApprovals ctx (← Approval.listMeta) (← Store.now)
+  let some hp ← Approval.load? idP | check "still stored" false
+  checkEq "a request whose token is revoked is withdrawn" hp.status.name "withdrawn"
+  checkEq "and says why" (hp.result.bind (·.error)) (some Approval.tokenRevoked)
+  checkEq "a decided one is unaffected" (← status idQ) (some "denied")
+  check "and keeps no such reason" ((← Approval.load? idQ).bind (·.result)).isNone
+  let listed ← api new "GET" "/.kleis/v1/approvals"
+  check "the new token's list shows it withdrawn, and why"
+    (has listed idP && has listed "\"withdrawn\"" && has listed "token has been revoked")
+  let polled ← api new "GET" s!"/.kleis/v1/approvals/{idP}"
+  check "and so does polling it" (has polled "\"status\": \"withdrawn\"" && has polled "token has been revoked")
+  let page ← pageOf idP
+  check "the page says the token has been revoked"
+    (has page "this request&#39;s token has been revoked")
+  check "and offers no tap" (!has page "Approve with security key" && !has page "id=\"approve\"")
+  let tap ← key.assert (Approval.challenge idP .approve (Approval.digest hp.request)) originUrl "localhost"
+  let (sp, ap) ← Proxy.decide ctx idP (asTap "approve" tap) "127.0.0.1"
+  checkEq "a tap is refused" sp 409
+  check "saying why" (has ((ap.str? "error").getD "") "token has been revoked")
+
+  -- Seen lazily: revoked with nothing swept, the first look withdraws it.
+  let lazy ← issuedToken "lazy" now
+  let some idL := approvalIdOf (← through ctx lazy port "/send" "{\"to\": [\"l@example.org\"]}")
+    | check "a request of another token is held" false
+  let some hl ← Approval.load? idL | check "stored" false
+  ctx.revocations.set { ids := hp.revocationIds ++ hl.revocationIds }
+  checkEq "the CLI's view, which writes nothing, has it withdrawn"
+    (let (st, why) := hl.standing (← ctx.revocations.get).ids (← Store.now); (st.name, why))
+    ("withdrawn", some Approval.tokenRevoked)
+  checkEq "the record is still pending until the daemon looks" (← status idL) (some "pending")
+  check "the page, opened, says it is revoked" (has (← pageOf idL) "token has been revoked")
+  checkEq "and that look withdrew it" (← status idL) (some "withdrawn")
+  ctx.revocations.set { ids := [] }
+
+  -- Past the token's own expiry, likewise.
+  let some idX := approvalIdOf (← through ctx new port "/send" "{\"to\": [\"x@example.org\"]}")
+    | check "a request of the new token is held" false
+  let _ ← Approval.transition idX fun h => .ok { h with tokenExpires := some (now - 1) }
+  let some hx ← Proxy.current ctx idX | check "stored" false
+  checkEq "a request whose token has expired is withdrawn" hx.status.name "withdrawn"
+  checkEq "and says so" (hx.result.bind (·.error)) (some Approval.tokenExpired)
+  checkEq "none of these reached the origin"
+    ((← seen.get).filter (·.startsWith "POST /send")).length sendsBefore
+
+/-- A held request is decided again when approved: a grant changed since to refuse it, and it
+is not sent. -/
+def redecidedTests (ctx : Proxy.Context) (key : Key) (port : Nat) (seen : IO.Ref (List String))
+    (token : Biscuit) : IO Unit := do
+  let originUrl := ctx.config.approvalOrigin
+  let rf ← through ctx token port "/send" "{\"to\": [\"f@example.org\"]}"
+  let some idF := approvalIdOf rf | check "F is held" false rf
+  let some hf ← Approval.load? idF | check "F is stored" false
+  let refusing ← IO.ofExcept (Policy.Grant.ofToml (localGrant.replace "approve if operation(\"send\");\n" ""))
+  let registry ← ctx.registry.get
+  let changedRegistry ← IO.mkRef { registry with grants := #[refusing] }
+  let changed : Proxy.Context := { ctx with registry := changedRegistry }
+  let tapF ← key.assert (Approval.challenge idF .approve (Approval.digest hf.request)) originUrl "localhost"
+  let (_, af) ← Proxy.decide changed idF (match tapF with
+    | .obj fs => .obj (("action", .str "approve") :: fs) | j => j) "127.0.0.1"
+  checkEq "a request its grant refuses since is not sent" (af.str? "status") (some "failed")
+  checkEq "and the origin never saw it" ((← seen.get).filter (·.startsWith "POST /send")).length 1
+
 def approvalTests : IO Unit := do
   group "approvals: the `approve` effect"
   let (src, idx) := Policy.markApprovals
@@ -421,6 +593,7 @@ spec plain
     (((Proxy.approvalPageHtml (default : Config) plain [] "n").splitOn "class=\"warn\"").length == 1)
 
   approvalReturnTests plain
+  tokenIdentityTests
 
   group "approvals: held, approved, sent exactly once"
   let (port, seen, originTask) ← startOrigin
@@ -597,17 +770,8 @@ spec plain
     check "an interrupted send is found on startup" (marked.contains idE)
     checkEq "and marked failed" ((← Approval.load? idE).map (·.status.name)) (some "failed")
 
-    -- A revoked token's held request is not sent, even when approved.
-    let rf ← through ctx token port "/send" "{\"to\": [\"f@example.org\"]}"
-    let some idF := approvalIdOf rf | check "F is held" false rf
-    let some hf ← Approval.load? idF | check "F is stored" false
-    ctx.revocations.set { ids := hf.revocationIds }
-    let tapF ← key.assert (Approval.challenge idF .approve (Approval.digest hf.request)) originUrl "localhost"
-    let (_, af) ← Proxy.decide ctx idF (match tapF with
-      | .obj fs => .obj (("action", .str "approve") :: fs) | j => j) "127.0.0.1"
-    checkEq "a request whose token was revoked since is not sent" (af.str? "status") (some "failed")
-    checkEq "and the origin never saw it" ((← seen.get).filter (·.startsWith "POST /send")).length 1
-    ctx.revocations.set { ids := [] }
+    redecidedTests ctx key port seen token
+    revokedHoldTests ctx key port seen
 
     -- The audit log has the story.
     let log := (← Store.read? (← Dirs.auditLog)).getD ""
