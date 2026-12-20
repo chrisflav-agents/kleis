@@ -97,7 +97,29 @@ def wireTests : IO Unit := do
   | .done v _ => checkEq "a zero old id is a create" (bool? v ["updates", "0", "create"]) (some true)
   | _ => check "a create decodes" false
 
+  -- What git sends first when a push is larger than `http.postBuffer`: the whole
+  -- body is one flush packet, and the pack follows in a second, chunked request.
+  match Wire.gitReceivePackDecoder.step (Bytes.ofString "0000") true with
+  | .done v consumed => do
+    checkEq "git's probe decodes as a probe" (bool? v ["probe"]) (some true)
+    checkEq "that updates no ref" (at? v ["updates", "0"]).isNone true
+    checkEq "and is consumed whole" consumed 4
+  | _ => check "git's probe decodes" false
+  match Wire.gitReceivePackDecoder.step (Bytes.ofString "0000") false with
+  | .need _ => check "a flush that may not be the whole body asks for more" true
+  | _ => check "a flush that may not be the whole body asks for more" false
+  -- Only the bare flush is a probe: anything behind it is not git's.
+  match Wire.gitReceivePackDecoder.step (Bytes.ofString "0000PACK") true with
+  | .opaque => check "a flush with more behind it is opaque" true
+  | _ => check "a flush with more behind it is opaque" false
+  match Wire.gitReceivePackDecoder.step (Bytes.ofString push) false with
+  | .done v _ => checkEq "a real push is not a probe" (bool? v ["probe"]) (some false)
+  | _ => check "a push decodes" false
+
   group "git upload-pack"
+  match Wire.gitUploadPackDecoder.step (Bytes.ofString "0000") true with
+  | .done v _ => checkEq "git's probe decodes as a probe" (bool? v ["probe"]) (some true)
+  | _ => check "git's probe of upload-pack decodes" false
   let fetch := pkt s!"want {oidA} multi_ack\n" ++ pkt s!"want {oidB}\n" ++ "0000"
     ++ pkt s!"have {oidA}\n" ++ pkt "done\n"
   match Wire.gitUploadPackDecoder.step (Bytes.ofString fetch) true with

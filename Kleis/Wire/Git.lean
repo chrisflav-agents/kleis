@@ -92,6 +92,17 @@ private def splitCaps (s : String) : String × List String :=
     (content, (caps.splitOn " ").map Str.trim |>.filter (!·.isEmpty))
   | none => (s, [])
 
+/-- Is this whole body a single flush packet: git's probe?
+
+A request larger than `http.postBuffer` (1 MiB unless configured) cannot be resent
+from git's buffer if the server asks for authentication half-way, so git first sends
+the same request with only `0000` as its body, and streams the real one, chunked, only
+once that has been answered.  For `receive-pack` a flush before any command is a push
+of nothing — the server reads no pack and changes no ref — and for `upload-pack` it is
+a request for nothing; either is answered and forgotten. -/
+private def isProbe (buf : Bytes) (complete : Bool) : Bool :=
+  complete && buf.size == 4 && Bytes.toStringLossy buf == "0000"
+
 /-- Describe one ref update. -/
 private def refUpdate (line : String) : Option Value :=
   match line.splitOn " " with
@@ -111,6 +122,17 @@ def gitReceivePackDecoder : PureDecoder where
   name := "git-receive-pack"
   media := #["application/x-git-receive-pack-request"]
   step := fun buf complete =>
+    -- No ref is updated, so there is nothing for a policy to refuse but the push
+    -- itself, which the request's route already describes.
+    if isProbe buf complete then
+      .done (.map [
+        (.str "kind", .str "receive-pack"),
+        (.str "probe", .bool true),
+        (.str "capabilities", .array []),
+        (.str "updates", .array []),
+        (.str "update_count", .integer 0),
+        (.str "signed", .bool false)]) buf.size
+    else
     match readPkts buf 0 (buf.size + 1) [] with
     | .malformed => .opaque
     | .frames pkts offset sawFlush =>
@@ -131,6 +153,7 @@ def gitReceivePackDecoder : PureDecoder where
         let updates := all.filterMap refUpdate
         .done (.map [
           (.str "kind", .str "receive-pack"),
+          (.str "probe", .bool false),
           (.str "capabilities", .array (caps.map Value.str)),
           (.str "updates", .array updates),
           (.str "update_count", .integer updates.length),
@@ -141,6 +164,9 @@ def gitUploadPackDecoder : PureDecoder where
   name := "git-upload-pack"
   media := #["application/x-git-upload-pack-request"]
   step := fun buf complete =>
+    if isProbe buf complete then
+      .done (.map [(.str "kind", .str "probe"), (.str "probe", .bool true)]) buf.size
+    else
     match readPkts buf 0 (buf.size + 1) [] with
     | .malformed => .opaque
     | .frames pkts offset sawFlush =>
