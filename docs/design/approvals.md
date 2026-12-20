@@ -205,6 +205,8 @@ pending ──tap: approve──▶ approved ──sent──▶ executed   (the
    │                                                       the origin could not be reached)
    ├──tap: deny────────────▶ denied
    ├──the bearer withdraws─▶ withdrawn
+   ├──its token is revoked,─▶ withdrawn  (the reason in `result.error`)
+   │  or past its expiry
    └──ttl passes───────────▶ expired
 ```
 
@@ -231,13 +233,43 @@ whether the origin acted on it is unknown, and saying so is better than sending 
 **Expiry** is lazy: a pending record past `approvals.ttl` (24 h) is marked `expired`, and
 audited, the first time anything looks at it.
 
+**A dead token's requests do not wait.**  A record keeps the token that made it, and the
+token's own expiry (the earliest `time` check of its blocks, as kleis writes them).  Once that
+token is revoked — any of its revocation ids is on the list — or past that expiry, no tap could
+send the request: step 3 would refuse it.  So it is not left `pending` for the rest of its ttl,
+to be shown to an approver, copied into an inbox, and fail when tapped: it becomes `withdrawn`,
+with `this request's token has been revoked` (or `… has expired`) as its result's error, and an
+audited `withdrawn` event.  The daemon does this when it sees the revocation — `POST
+/.kleis/v1/revoke`, a change to the revocation list on disk (`kleis token revoke`), its own
+start — and, for whatever that misses, the first time anything looks at the record: the page,
+a tap, the bearer's API, the next hold.  The page shows the reason and offers no tap; a tap is
+refused (409) with it.  `kleis approval list` shows such a record as `withdrawn`, with the
+reason, as soon as the token is on the list; it writes nothing (only the daemon writes
+records), and the daemon writes it down the next time it looks.  `withdrawn` rather than a
+status of its own, so that whatever already reads the statuses — an inbox that mirrors pending
+requests — takes it for what it is: done, and nobody's to decide.
+
 The bearer polls `GET /.kleis/v1/approvals/<id>` with its token (or lists `GET
 /.kleis/v1/approvals`), and may withdraw a pending one with `DELETE`.  Only the token that made
 the request — or an attenuation of it — sees it; to any other it does not exist (404).  Whose a
 request is is the whole list of the token's revocation ids, one per block: a caller's list must
 start with it.  The authority block alone would not do, since tokens derived from one parent
 through `/.kleis/v1/derive` share it, and one task must not see, read the answer to, or withdraw
-another's requests.  The answer:
+another's requests.
+
+**Earlier tokens of the same identity.**  A bearer's token is replaced — rotated — often, and the
+old one revoked; what the old one asked for must not be lost to the bearer, who would otherwise
+never see it withdrawn or decided.  So an unattenuated token (a single block) also sees, and may
+withdraw, the requests made by any other unattenuated token of the same *identity*: the SHA-256
+of its authority block — every fact (bearer, grants, specs, `issuer`, `issued_by`, every fact an
+issuer stated), every rule and every check but the expiry (`Token.identityOf?`).  Tokens issued
+alike at different times share it; a token for another bearer, other specs or grants, other
+facts or other narrowing checks does not, and gets 404 as before.  Attenuated tokens take no part
+on either side: a token derived from another shares its parent's authority block, and is still a
+task of its own — its parent and siblings do not see its requests, nor it theirs, beyond the
+prefix rule above.  The alternative — carrying pending requests over to the new token when it is
+issued — would need kleis to know which token replaces which, which it is not told; and it would
+move requests between tokens, where this only widens who may look.  The answer:
 
 ```json
 {"id": "…", "status": "executed", "method": "POST", "url": "http://kleis-mail:8025/send",
@@ -311,7 +343,7 @@ fields — `id`, `event`, `digest`, and for a person's decision `by` (the key's 
 | `refused-tap` | a tap that did not verify, and why (at most 20 a minute) |
 | `executed` | sent; the origin's status, the credential and its fingerprint |
 | `failed` | approved and not sent (decided again and refused, the token revoked, the origin unreachable, the daemon stopped mid-send) |
-| `withdrawn`, `expired` | the bearer withdrew it; nobody decided in time |
+| `withdrawn`, `expired` | the bearer withdrew it, or its token was revoked or expired (the outcome says which); nobody decided in time |
 | `purged` | the record was deleted after the retention period |
 | `enrolled` | a key was enrolled, by name |
 

@@ -213,7 +213,10 @@ kleis approver enrol --name christian-yubikey   # prints a one-time enrolment li
 kleis approval list                             # what is waiting
 ```
 
-Denials, withdrawals, expiry and every tap are in the audit log.
+A held request whose token is revoked, or past its own expiry, is withdrawn rather than left
+pending (`this request's token has been revoked`), and the page offers no tap for it. A bearer's
+new token, issued alike, sees and may withdraw what its earlier tokens asked for; no other token
+does. Denials, withdrawals, expiry and every tap are in the audit log.
 [docs/design/approvals.md](docs/design/approvals.md) is the design.
 
 ## Tokens for jobs
