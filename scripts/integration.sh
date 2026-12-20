@@ -226,7 +226,7 @@ APPROVAL="$(tr -d '\r' < "$WORK/held-headers" | sed -n 's/^x-kleis-approval: //p
 [ -n "$APPROVAL" ]; check $? "the answer names the approval" "$(cat "$WORK/held-headers")"
 grep -q "approval $APPROVAL pending" "$WORK/kleisd.log"
 check $? "the daemon logs a link to the approval page" "$(tail -5 "$WORK/kleisd.log")"
-"$KLEIS" approval list | grep -q "$APPROVAL"
+"$KLEIS" approval list | grep "$APPROVAL" > /dev/null
 check $? "kleis approval list shows it"
 OUT="$(curl -s -H "Proxy-Authorization: Bearer $HELD_TOKEN" "http://127.0.0.1:$KLEIS_PORT/.kleis/v1/approvals/$APPROVAL")"
 echo "$OUT" | grep -q '"status": "pending"'
@@ -581,7 +581,9 @@ OUT="$(curl -s -H "Authorization: Bearer $ISSUER" -H 'content-type: application/
 JOB_TOKEN="$(echo "$OUT" | python3 -c 'import json,sys;print(json.load(sys.stdin)["token"])' 2>/dev/null)"
 JOB_REV="$(echo "$OUT" | python3 -c 'import json,sys;print(json.load(sys.stdin)["revocation_ids"][0])' 2>/dev/null)"
 [ -n "$JOB_TOKEN" ]; check $? "the issuer mints a token" "$OUT"
-"$KLEIS" token inspect --token "$JOB_TOKEN" | grep -q 'issued_by("ci")'
+# Not `grep -q`: it stops reading at the first match, and kleis, still writing, fails on the
+# closed pipe, which pipefail reports as a failure.
+"$KLEIS" token inspect --token "$JOB_TOKEN" | grep 'issued_by("ci")' > /dev/null
 check $? "which says who issued it" "$("$KLEIS" token inspect --token "$JOB_TOKEN")"
 OUT="$(curl -s --proxy "http://kleis:$JOB_TOKEN@127.0.0.1:$TLS_KLEIS_PORT" \
   --proxy-basic --cacert "$CA" "https://127.0.0.1:$TLS_PORT/echo" 2>&1)"
@@ -1062,7 +1064,7 @@ read -r SUB_PASS SUB_FAIL < "$DR/counts" 2>/dev/null || { SUB_FAIL=$((FAIL+1)); 
 PASS=$SUB_PASS; FAIL=$SUB_FAIL
 echo
 echo "== the audit log"
-"$KLEIS" audit verify | grep -q 'chain intact'
+"$KLEIS" audit verify | grep 'chain intact' > /dev/null
 check $? "the audit chain is intact" "$("$KLEIS" audit verify)"
 LINES="$(wc -l < "$KLEIS_HOME/data/audit.log")"
 [ "$LINES" -ge 6 ]; check $? "every decision was recorded" "got $LINES lines"

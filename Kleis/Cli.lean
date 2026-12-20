@@ -396,13 +396,18 @@ directory.  Deciding is done on the approval page with a security key, never her
 def cmdApproval (args : Args) : IO Unit := do
   let config ← loadConfig
   let now ← Store.now
-  let shown (h : Approval.Held) : String :=
-    if h.status == .pending && h.expiredAt now then "expired" else h.status.name
+  -- As the daemon would find it now; the daemon writes that down the next time it looks.
+  let revoked := (← Token.loadRevocations).ids
+  let shown (h : Approval.Held) : String := (h.standing revoked now).1.name
+  let why (h : Approval.Held) : String :=
+    match h.standing revoked now with
+    | (.withdrawn, some e) => s!" ({e})"
+    | _ => ""
   match args.at? 1 with
   | some "show" =>
     let some id := args.at? 2 | die "usage: kleis approval show <id>"
     let some h ← Approval.load? id | die s!"no approval `{id}`"
-    say s!"approval {h.id}: {shown h}"
+    say s!"approval {h.id}: {shown h}{why h}"
     say s!"  page     {config.approvalOrigin}/.kleis/approve/{h.id}"
     say s!"  held     {h.created}, expires {h.expires}"
     say s!"  grant    {h.grant} (policy {h.policy}), service {h.service}, bearer {h.bearer}"
@@ -419,7 +424,7 @@ def cmdApproval (args : Args) : IO Unit := do
     let pendingOnly := !args.flag "all"
     for h in all do
       if !pendingOnly || shown h == "pending" then
-        say s!"{h.id}\t{shown h}\t{h.oneLine}"
+        say s!"{h.id}\t{shown h}\t{h.oneLine}{why h}"
 
 /-- `kleis approver enrol|list|remove` — the security keys that may approve. -/
 def cmdApprover (args : Args) : IO Unit := do

@@ -251,6 +251,14 @@ private def revokeFor (ctx : Context) (issuer : Issuer) (body : Json) :
   Token.revoke record.revocationIds
   ctx.revocations.modify fun r =>
     { r with ids := r.ids ++ record.revocationIds.filter (!r.ids.contains ·) }
+  -- What the token held for approval can no longer be sent, so it no longer waits.  The
+  -- revocation has taken effect: a failure here is logged, not answered, and `Proxy.current`
+  -- withdraws such a request the first time it is looked at.
+  try voidDeadApprovals ctx (← Approval.listMeta) (← Store.now)
+  catch e =>
+    let err ← IO.getStderr
+    err.putStrLn s!"kleis: withdrawing the revoked token's held requests: {e}"
+    err.flush
   return .ok (.obj [("revoked", .arr (record.revocationIds.map Json.str))])
 
 /-- Serve one request addressed to the daemon. -/

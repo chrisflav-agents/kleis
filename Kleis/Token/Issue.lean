@@ -330,6 +330,68 @@ def bearerOf? (token : Biscuit) : Option String := (authorityStrings token "bear
 /-- The issuer a token is the credential of, if it is one. -/
 def issuerOf? (token : Biscuit) : Option String := (authorityStrings token "issuer").head?
 
+/-- The date a check stops a token at, if it is an expiry check exactly as `expiryCheck` builds
+it — as `issue` and `/.kleis/v1/derive` write it.  Any other check, however it reads, is not
+taken for one. -/
+def expiryOfCheck? (c : Builder.Check) : Option Nat :=
+  match c.queries with
+  | [q] => match q.expressions with
+    | [e] => match e.ops with
+      | [_, .value (.date d), _] =>
+        if reprStr c == reprStr (expiryCheck d) then some d else none
+      | _ => none
+    | _ => none
+  | _ => none
+
+/-- A block's checks, spelled out; one that does not convert is left out. -/
+private def blockChecks (token : Biscuit) (b : Block) : List Builder.Check :=
+  b.checks.filterMap fun c => (Builder.Check.convertFrom token.symbols c).toOption
+
+/-- When a token stops working by its own expiry checks: the earliest date any of its blocks'
+`expiryCheck`s names.  `none` if it has none that `expiryOfCheck?` recognises. -/
+def expiryOf? (token : Biscuit) : Option Nat :=
+  ((token.blocks.flatMap (blockChecks token)).filterMap expiryOfCheck?).min?
+
+/-- Whether a bearer name is one kleis fills in when nobody named the bearer: `unnamed`
+(`kleis token issue`) or `<issuer>:unnamed` (`/.kleis/v1/tokens`, `/.kleis/v1/derive`).  Such a
+name says nothing about who holds the token — an issuer that mints one per job without naming
+the bearer gives every job the same one — so it is never an identity (`identityOf?`).  A bearer
+spelled this way on purpose is treated the same. -/
+def defaultBearer (bearer : String) : Bool :=
+  bearer == "unnamed" || bearer.endsWith ":unnamed"
+
+/-- Who a token is, as far as kleis can tell, as a hex SHA-256: its authority block — every
+fact (the bearer, the grants, the specs, `issuer`, `issued_by`, and every fact an issuer stated),
+every rule and every check but the expiry.  Two tokens issued alike, at different times, are
+the same identity: what one may do, the other may do.  Blocks appended after the authority are
+not part of it, so a token and its attenuations share it.
+
+The identity stands for one principal only because the bearer was named: whoever issues tokens
+gives each principal a bearer of its own, and two tokens with the same bearer, grants and facts
+are that principal's token rotated.  So it is `none` for a token that names no bearer, or whose
+bearer is the default (`defaultBearer`) — two jobs whose issuer left the bearer out are two
+principals, not one. -/
+def identityOf? (token : Biscuit) : Option String := do
+  let authority ← token.blocks.head?
+  let bearer ← bearerOf? token
+  if defaultBearer bearer then none
+  let facts := authority.facts.map fun f =>
+    reprStr (Builder.Predicate.convertFrom token.symbols f.predicate).toOption
+  let rules := authority.rules.map fun r =>
+    reprStr (Builder.Rule.convertFrom token.symbols r).toOption
+  let checks := (authority.checks.map fun c =>
+    (Builder.Check.convertFrom token.symbols c).toOption).filter (fun
+      | some c => (expiryOfCheck? c).isNone
+      | none => true)
+  pure (Bytes.toHex (Sha256.hash (Bytes.ofString (reprStr (facts, rules, checks.map reprStr)))))
+
+/-- A token's identity (`identityOf?`) when it is unattenuated — its authority block and nothing
+after it — and `none` otherwise.  What a held request is filed under for its identity, and what a
+caller asks with: a token derived from another (`/.kleis/v1/derive`) is a task of its own, and
+neither its parent nor its siblings, which share the authority block, may speak for it. -/
+def ownIdentity? (token : Biscuit) : Option String :=
+  if (Biscuit.revocationIdentifiers token).length == 1 then identityOf? token else none
+
 /-- The text form of a token, as it is pasted into a proxy URL or an
 environment variable. -/
 def print (token : Biscuit) : String := Biscuit.toBase64 token
