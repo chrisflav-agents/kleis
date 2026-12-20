@@ -83,6 +83,11 @@ ready, which is not the same as end of stream — see `atEof`. -/
 @[extern "kleis_tls_read"]
 opaque readRaw (s : @& Session) (max : UInt32) : IO ByteArray
 
+/-- Does the session take a retried write from a buffer at a new address?  It must:
+a write retried after a short one passes the same bytes in a newly built array. -/
+@[extern "kleis_tls_accepts_moving_write"]
+opaque acceptsMovingWrite (s : @& Session) : IO Bool
+
 /-- Has the peer sent `close_notify`? -/
 @[extern "kleis_tls_eof"]
 opaque atEof (s : @& Session) : IO Bool

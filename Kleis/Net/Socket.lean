@@ -47,6 +47,14 @@ def ofSocket (sock : Socket) (describe : String) (idleSeconds : Nat := 0) : IO S
   -- connection that relayed a large pack.
   let closedTask : Task (Option (Except IO.Error (Option ByteArray))) :=
     closedSignal.result?.map (fun _ => none)
+  -- Whether the idle timer closed the stream, rather than somebody calling `close`.
+  let idled ← IO.mkRef false
+  let idleMessage := s!"{describe}: closed after {idleSeconds} s without a byte read or \
+    written ([limits] idle_timeout_seconds)"
+  -- After an idle close a read or write fails with the reason, so that whatever was
+  -- relaying the stream records it, instead of a read ending as if the peer had closed.
+  let ended : IO Bytes := do
+    if ← idled.get then throw (IO.userError idleMessage) else return ByteArray.empty
   let timer ← if idleSeconds == 0 then pure none
     else some <$> Std.Internal.UV.Timer.mk (UInt64.ofNat (idleSeconds * 1000)) false
   let close : IO Unit := do
@@ -66,23 +74,41 @@ def ofSocket (sock : Socket) (describe : String) (idleSeconds : Nat := 0) : IO S
     -- which waits for a socket operation — would wait for itself.
     let _ ← IO.mapTask (t := fired.result?) fun r => do
       if r.isSome then
-        let _ ← IO.asTask (prio := .dedicated) close
+        let _ ← IO.asTask (prio := .dedicated) do
+          -- Said, so that an idle close is not taken for the peer hanging up: a quiet
+          -- event stream or a slow answer cut off here is otherwise a mystery.
+          if !(← closed.get) then
+            idled.set true
+            try
+              let h ← IO.getStderr
+              h.putStrLn s!"kleis: {idleMessage}"
+              h.flush
+            catch _ => pure ()
+          close
   -- Activity puts the deadline off again.
   let touch : IO Unit := do
     if let some t := timer then t.reset
   return {
     read := fun max => do
-      if ← closed.get then return ByteArray.empty
+      if ← closed.get then return ← ended
       let received ← sock.recv? (UInt64.ofNat (max.max 1))
+      -- A `close` between the check above and the receive cancelled nothing, and the
+      -- receive would hold the descriptor until the peer sent or closed; so it is
+      -- cancelled here.  `close` sets the flag before it cancels, so one of the two
+      -- always sees the other's receive.
+      if ← closed.get then
+        try sock.cancelRecv catch _ => pure ()
+        return ← ended
       -- `result?`, not `result!`: a receive `close` cancelled is dropped, not resolved.
       let first ← IO.waitAny [received.result?.map fun r => some (r.getD (Except.ok none)), closedTask]
       match first with
-      | none => return ByteArray.empty
+      | none => ended
       | some (.error e) => throw e
-      | some (.ok none) => return ByteArray.empty
+      | some (.ok none) => ended
       | some (.ok (some b)) => touch; return b
     write := fun b => do
       if b.size == 0 then pure () else
+        if ← idled.get then throw (IO.userError idleMessage)
         await (← sock.send #[b])
         touch
     close

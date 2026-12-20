@@ -68,14 +68,34 @@ def boundsTests : IO Unit := do
     let s ← Net.Tcp.accept server (idleSeconds := 1)
     let t0 ← IO.monoMsNow
     -- The client sends nothing: the read must end, not wait for ever.
-    let got ← s.read 4096
-    return (got.size, (← IO.monoMsNow) - t0)
+    let got ← try (s.read 4096).map Except.ok catch e => pure (.error (toString e))
+    let waited := (← IO.monoMsNow) - t0
+    let again ← try (s.read 4096).map Except.ok catch e => pure (.error (toString e))
+    return (got, again, waited)
   let client ← Net.Tcp.connect "127.0.0.1" port
   match ← IO.wait accepted with
-  | .ok (n, waited) =>
-    checkEq "a read on a silent connection ends" n 0
+  | .ok (got, again, waited) =>
+    -- Failing with the reason, so that a relay records an idle close as one rather
+    -- than as the peer having hung up.
+    let (failed, said) := match got with
+      | .error e => ((e.splitOn "idle_timeout_seconds").length != 1, e)
+      | .ok b => (false, s!"it returned {b.size} bytes")
+    check "a read on a silent connection fails with the reason" failed said
     check "after the idle timeout" (waited ≥ 500 && waited < 10000) s!"{waited} ms"
+    check "and so does every read after it" (match again with | .error _ => true | _ => false)
   | .error e => check "the silent connection was closed" false (toString e)
+  client.close
+
+  -- A stream closed by its owner still reads as ended, not as failed.
+  let (server, port) ← Net.Tcp.listen "127.0.0.1" 0
+  let closing ← IO.asTask (prio := .dedicated) do
+    let s ← Net.Tcp.accept server (idleSeconds := 30)
+    s.close
+    s.read 4096
+  let client ← Net.Tcp.connect "127.0.0.1" port
+  match ← IO.wait closing with
+  | .ok b => checkEq "a read after close is the end of the stream" b.size 0
+  | .error e => check "a read after close is the end of the stream" false (toString e)
   client.close
 
   -- Activity puts the deadline off: a slow but steady peer is not cut off.
@@ -119,5 +139,10 @@ def boundsTests : IO Unit := do
   let _ ← IO.wait sender
   checkEq "a large write arrives whole" got.size size
   check "and in order" (got == payload)
+  -- A short write is retried with the same bytes in a new array; OpenSSL refuses that
+  -- as a "bad write retry" unless the session was told to expect it.
+  let session ← Net.Tls.mkSession clientCtx false "big.example"
+  check "a session takes a retried write from a moved buffer"
+    (← Net.Tls.acceptsMovingWrite session)
 
 end KleisTests
