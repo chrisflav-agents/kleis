@@ -142,6 +142,20 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
+        elif self.path.startswith("/echo?size="):
+            # A large answer of a given size, for the soak test (`scripts/soak.py`).
+            n = int(self.path.split("=", 1)[1])
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(n))
+            self.end_headers()
+            block = b"x" * 65536
+            while n > 0:
+                self.wfile.write(block[:min(n, len(block))])
+                n -= min(n, len(block))
+        elif self.path.startswith("/echo?respond=length"):
+            # A large upload answered with its length only, for the soak test.
+            self._json(200, {"length": len(body)})
         elif self.path.split("?")[0].split("/")[1:2] in (["echo"], ["api"], ["repos"]):
             # `/api/` stands in for the diff-reviewer platform, `/repos/` for GitHub's API.
             self._echo(body)

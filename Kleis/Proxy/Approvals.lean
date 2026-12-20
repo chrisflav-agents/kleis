@@ -169,7 +169,7 @@ def sendStored (ctx : Context) (outgoing : Model.Request) : IO Approval.Result :
     method := outgoing.method, target := outgoing.originTarget, version := "HTTP/1.1"
     headers, framing := if body.size == 0 then .empty else .length body.size }
   let origin ← Net.openOrigin ctx.clientCtx outgoing.scheme outgoing.host
-    (UInt16.ofNat outgoing.port)
+    (UInt16.ofNat outgoing.port) (idleSeconds := ctx.config.idleTimeoutSeconds)
   try
     origin.write head
     if body.size > 0 then origin.write body

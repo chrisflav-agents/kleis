@@ -1,4 +1,5 @@
 import Kleis.Token.Issue
+import Std.Data.HashSet
 
 /-!
 # Revocation
@@ -23,6 +24,17 @@ structure Revocations where
   /-- The revoked identifiers, hex. -/
   ids : List String
   deriving Inhabited
+
+/-- What was just read from disk, and whatever is in memory that it lacks: a revocation
+made a moment ago is in memory and on disk, but a read of the file that raced its write
+would drop it.
+
+The list only grows — every job's token is revoked when the job ends — so the union is
+taken through a set: compared pairwise it cost the square of the list's length on every
+reload, and reloads come every few seconds while jobs end. -/
+def Revocations.merge (disk inMemory : Revocations) : Revocations :=
+  let known : Std.HashSet String := disk.ids.foldl (·.insert ·) {}
+  { ids := disk.ids ++ inMemory.ids.filter (!known.contains ·) }
 
 /-- Read the revocation list. -/
 def loadRevocations : IO Revocations := do
