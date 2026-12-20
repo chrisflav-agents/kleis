@@ -330,6 +330,47 @@ def bearerOf? (token : Biscuit) : Option String := (authorityStrings token "bear
 /-- The issuer a token is the credential of, if it is one. -/
 def issuerOf? (token : Biscuit) : Option String := (authorityStrings token "issuer").head?
 
+/-- The date a check stops a token at, if it is an expiry check exactly as `expiryCheck` builds
+it — as `issue` and `/.kleis/v1/derive` write it.  Any other check, however it reads, is not
+taken for one. -/
+def expiryOfCheck? (c : Builder.Check) : Option Nat :=
+  match c.queries with
+  | [q] => match q.expressions with
+    | [e] => match e.ops with
+      | [_, .value (.date d), _] =>
+        if reprStr c == reprStr (expiryCheck d) then some d else none
+      | _ => none
+    | _ => none
+  | _ => none
+
+/-- A block's checks, spelled out; one that does not convert is left out. -/
+private def blockChecks (token : Biscuit) (b : Block) : List Builder.Check :=
+  b.checks.filterMap fun c => (Builder.Check.convertFrom token.symbols c).toOption
+
+/-- When a token stops working by its own expiry checks: the earliest date any of its blocks'
+`expiryCheck`s names.  `none` if it has none that `expiryOfCheck?` recognises. -/
+def expiryOf? (token : Biscuit) : Option Nat :=
+  ((token.blocks.flatMap (blockChecks token)).filterMap expiryOfCheck?).min?
+
+/-- Who a token is, as far as kleis can tell, as a hex SHA-256: its authority block — every
+fact (the bearer, the grants, the specs, `issuer`, `issued_by`, and every fact an issuer stated),
+every rule and every check but the expiry.  Two tokens issued alike, at different times, are
+the same identity: what one may do, the other may do.  Blocks appended after the authority are
+not part of it, so a token and its attenuations share it.  `none` for a token that names no
+bearer. -/
+def identityOf? (token : Biscuit) : Option String := do
+  let authority ← token.blocks.head?
+  let _ ← bearerOf? token
+  let facts := authority.facts.map fun f =>
+    reprStr (Builder.Predicate.convertFrom token.symbols f.predicate).toOption
+  let rules := authority.rules.map fun r =>
+    reprStr (Builder.Rule.convertFrom token.symbols r).toOption
+  let checks := (authority.checks.map fun c =>
+    (Builder.Check.convertFrom token.symbols c).toOption).filter (fun
+      | some c => (expiryOfCheck? c).isNone
+      | none => true)
+  pure (Bytes.toHex (Sha256.hash (Bytes.ofString (reprStr (facts, rules, checks.map reprStr)))))
+
 /-- The text form of a token, as it is pasted into a proxy URL or an
 environment variable. -/
 def print (token : Biscuit) : String := Biscuit.toBase64 token

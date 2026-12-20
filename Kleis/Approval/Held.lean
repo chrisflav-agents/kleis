@@ -13,8 +13,15 @@ pending ──tap: approve──▶ approved ──sent──▶ executed   (the
    │                                                       origin could not be reached)
    ├──tap: deny────────────▶ denied
    ├──the bearer withdraws─▶ withdrawn
+   ├──its token is revoked,─▶ withdrawn  (the reason in `result.error`)
+   │  or past its expiry
    └──ttl passes───────────▶ expired
 ```
+
+A request whose token is revoked, or past the token's own expiry, could never be sent — a tap
+would decide it again and refuse it — so it does not wait for anyone: it is `withdrawn`, with
+`this request's token has been revoked` (or `has expired`) as its result's error, the first
+time anything looks at it (`Kleis.Approval.Store.voidIfDead`).
 
 `approved` is written *before* the request is sent, under the daemon's approval lock, and
 nothing moves a record out of `pending` twice; so a request is sent at most once, however many
@@ -118,6 +125,12 @@ structure Held where
   decidedAt : Option Nat := none
   /-- What came of it. -/
   result : Option Result := none
+  /-- When the token stops working by its own expiry checks (`Token.expiryOf?`), if it says. -/
+  tokenExpires : Option Nat := none
+  /-- The token's identity (`Token.identityOf?`): a digest of its authority block, the same for
+  every token issued alike.  An unattenuated token of the same identity sees this request too,
+  so that a bearer whose token was rotated still finds what its earlier token asked for. -/
+  identity : Option String := none
   deriving Inhabited
 
 /-- Whether a token is the one that made this request, or an attenuation of it: a token's
@@ -127,9 +140,22 @@ token derived from the same parent — shares the authority block and differs af
 def holds (holder caller : List String) : Bool :=
   !holder.isEmpty && holder.isPrefixOf caller
 
-/-- Whether a token, by its revocation ids, may see and withdraw this request (`holds`). -/
-def Held.ownedBy (h : Held) (revocationIds : List String) : Bool :=
-  holds h.revocationIds revocationIds
+/-- Who asks about a held request: a token's revocation ids, and its identity
+(`Token.identityOf?`) when it may speak for it — only when it is unattenuated, a single block.
+A token derived from another (`/.kleis/v1/derive`) shares its parent's authority block, and so
+its identity, and must still not see a sibling's requests. -/
+structure Caller where
+  revocationIds : List String
+  identity : Option String := none
+
+/-- Whether a caller may see and withdraw a request held for a token with these revocation ids
+and this identity: it is that token or an attenuation of it (`holds`), or an unattenuated token
+of the same identity — the same bearer's token issued alike, before or after. -/
+def Caller.sees (c : Caller) (revocationIds : List String) (identity : Option String) : Bool :=
+  holds revocationIds c.revocationIds || (identity.isSome && identity == c.identity)
+
+/-- Whether a caller may see and withdraw this request (`Caller.sees`). -/
+def Held.ownedBy (h : Held) (c : Caller) : Bool := c.sees h.revocationIds h.identity
 
 /-- Whether its time has passed. -/
 def Held.expiredAt (h : Held) (now : Nat) : Bool := now ≥ h.expires
@@ -209,7 +235,8 @@ def Held.toJson (h : Held) : Json :=
         ("request", requestToJson h.request), ("digest", .str h.digest),
         ("decided_by", strOpt h.decidedBy), ("decided_key", strOpt h.decidedKey),
         ("decided_at", numOpt h.decidedAt),
-        ("result", match h.result with | some r => r.toJson | none => .null)]
+        ("result", match h.result with | some r => r.toJson | none => .null),
+        ("token_expires", numOpt h.tokenExpires), ("identity", strOpt h.identity)]
 
 /-- The record, read back. -/
 def Held.ofJson (j : Json) : Except String Held := do
@@ -231,7 +258,9 @@ def Held.ofJson (j : Json) : Except String Held := do
          decidedAt := (j.int? "decided_at").map (·.toNat)
          result := match j.field? "result" with
            | some (.obj fs) => some (Result.ofJson (.obj fs))
-           | _ => none }
+           | _ => none
+         tokenExpires := (j.int? "token_expires").map (·.toNat)
+         identity := j.str? "identity" }
 
 /-- What the bearer is told when polling: where it stands and, once sent, what came back —
 never the token, nor the request it already has. -/

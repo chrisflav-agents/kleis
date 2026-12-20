@@ -72,19 +72,24 @@ structure Meta where
   decidedAt : Option Nat
   revocationIds : List String
   digest : String
+  tokenExpires : Option Nat := none
+  identity : Option String := none
   deriving Inhabited
 
 /-- A record's metadata. -/
 def Held.meta (h : Held) : Meta :=
   { id := h.id, status := h.status, created := h.created, expires := h.expires
-    decidedAt := h.decidedAt, revocationIds := h.revocationIds, digest := h.digest }
+    decidedAt := h.decidedAt, revocationIds := h.revocationIds, digest := h.digest
+    tokenExpires := h.tokenExpires, identity := h.identity }
 
 /-- The metadata, as it is stored. -/
 def Meta.toJson (m : Meta) : Json :=
   .obj [("id", .str m.id), ("status", .str m.status.name),
         ("created", .num (toString m.created)), ("expires", .num (toString m.expires)),
         ("decided_at", match m.decidedAt with | some t => .num (toString t) | none => .null),
-        ("revocation_ids", .arr (m.revocationIds.map Json.str)), ("digest", .str m.digest)]
+        ("revocation_ids", .arr (m.revocationIds.map Json.str)), ("digest", .str m.digest),
+        ("token_expires", match m.tokenExpires with | some t => .num (toString t) | none => .null),
+        ("identity", match m.identity with | some i => .str i | none => .null)]
 
 /-- The metadata, read back. -/
 def Meta.ofJson (j : Json) : Option Meta := do
@@ -94,7 +99,9 @@ def Meta.ofJson (j : Json) : Option Meta := do
          expires := ((j.int? "expires").getD 0).toNat
          decidedAt := (j.int? "decided_at").map (·.toNat)
          revocationIds := (j.arr? "revocation_ids").filterMap Json.asString?
-         digest := (j.str? "digest").getD "" }
+         digest := (j.str? "digest").getD ""
+         tokenExpires := (j.int? "token_expires").map (·.toNat)
+         identity := j.str? "identity" }
 
 /-- Whether nothing more will happen to it: a final status, or pending past its time. -/
 def Meta.done (m : Meta) (now : Nat) : Bool :=
@@ -102,6 +109,31 @@ def Meta.done (m : Meta) (now : Nat) : Bool :=
 
 /-- Whether it waits for a decision. -/
 def Meta.waiting (m : Meta) (now : Nat) : Bool := m.status == .pending && now < m.expires
+
+/-- What a request withdrawn because its token was revoked says, as its result's error. -/
+def tokenRevoked : String := "this request's token has been revoked"
+
+/-- What a request withdrawn because its token expired says, as its result's error. -/
+def tokenExpired : String := "this request's token has expired"
+
+/-- Why a pending record can never be sent, whatever anyone decides: the token that made it is
+revoked — any of its revocation ids is in `revoked` — or past its own expiry.  A tap would decide
+it again and refuse it, so it does not wait for one. -/
+def Meta.deadToken? (m : Meta) (revoked : List String) (now : Nat) : Option String :=
+  if m.revocationIds.any revoked.contains then some tokenRevoked
+  else match m.tokenExpires with
+    | some t => if now ≥ t then some tokenExpired else none
+    | none => none
+
+/-- Where a record stands as it is read now, without writing anything: a pending one past its
+time is `expired`, and one whose token is dead (`Meta.deadToken?`) is `withdrawn`, with why.
+For a reader that is not the daemon, which alone writes records (`kleis approval list`). -/
+def Held.standing (h : Held) (revoked : List String) (now : Nat) : Status × Option String :=
+  if h.status != .pending then (h.status, h.result.bind (·.error))
+  else if h.expiredAt now then (.expired, none)
+  else match h.meta.deadToken? revoked now with
+    | some why => (.withdrawn, some why)
+    | none => (.pending, none)
 
 /-- When it was done with, for `retention`: when it was decided, or else when it expired. -/
 def Meta.doneAt (m : Meta) : Nat := m.decidedAt.getD m.expires
@@ -209,6 +241,25 @@ def expireIfDue (id : String) (now : Nat) : IO (Option (Held × Bool)) := do
     match ← transition id (fun h =>
         if h.status == .pending && h.expiredAt now then .ok { h with status := .expired }
         else .error "no longer pending") with
+    | some (.ok h') => return some (h', true)
+    | _ => return (← load? id).map (·, false)
+
+/-- A pending record whose token is revoked, or past its own expiry (`Meta.deadToken?`), becomes
+`withdrawn`, with why as its result's error.  One whose own time has passed is left to
+`expireIfDue`.  Returns the record as it now stands, and whether this call withdrew it (so the
+caller audits that once). -/
+def voidIfDead (id : String) (revoked : List String) (now : Nat) :
+    IO (Option (Held × Bool)) := do
+  match ← load? id with
+  | none => return none
+  | some h =>
+    let dead (h : Held) := if h.status != .pending || h.expiredAt now then none
+      else h.meta.deadToken? revoked now
+    if (dead h).isNone then return some (h, false)
+    match ← transition id (fun h =>
+        match dead h with
+        | some why => .ok { h with status := .withdrawn, result := some { error := some why } }
+        | none => .error "no longer pending") with
     | some (.ok h') => return some (h', true)
     | _ => return (← load? id).map (·, false)
 
