@@ -298,8 +298,33 @@ format (as does installing the credential again).  Check what `kleis credential
 list` shows for them before migrating: the configuration a record has then is
 the one that gets bound.
 
+Migrating does not stop an old record coming back.  The master key is unchanged, so
+a format 1 or 2 copy of a record restored from a backup or a snapshot of the store
+decrypts again, and since those formats never bound the configuration it can be
+restored with any token endpoint, `api` or `command`.  Once every record is
+migrated, set
+
+```toml
+[credentials]
+require_format = 3
+```
+
+and kleisd refuses to spend a record in an older format, naming it at startup and
+answering a request that needs it with an error.  Without the setting, such a
+record is used as before.  Declared credentials (`secret_file`) are not affected.
+
 kleisd serves at most `[limits] max_connections` client connections at once
-(1024 by default) and answers 503 to one more.
+(1024 by default, at least 1) and answers 503 to one more.  A value below 1 is a
+configuration error.
+
+### Upgrading
+
+- `[limits] max_connections` below 1, which used to refuse every connection, is now
+  a configuration error and kleisd does not start.
+- A TOML file (configuration, manifest, grant, spec, declared credential) that has
+  the same `[table]` header twice is now an error, as a key set twice already was.
+  Before, the two tables were silently merged.  Merge them into one.
+- `[credentials] require_format` is new and off by default (see above).
 
 A connection, the client's or the one to an origin, on which no byte has been read
 or written for `[limits] idle_timeout_seconds` (300 by default) is closed.  Without
