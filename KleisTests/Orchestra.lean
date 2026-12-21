@@ -44,7 +44,7 @@ def choose (registry : Service.Registry) (token : Biscuit) (method host path : S
   let grants ← match Policy.candidates registry token manifest host with
     | .ok gs => pure gs
     | .error r => throw r.toString
-  let decoder := manifest.decoderFor contentType request
+  let decoder := manifest.decoderOfHeaders headers request
   let decoded := match decoder with
     | .pure d => match d.step bytes true with
       | .done v _ => some v

@@ -47,6 +47,18 @@ structure PureDecoder where
   /-- Decode a prefix.  The flag says whether the prefix is the whole body. -/
   step : Bytes → Bool → Decoded
 
+/-- The decoder, refusing a decoded body that has one of these top-level keys: such a body is
+`opaque`, which under a configured decoder is undecodable and refused. -/
+def PureDecoder.refusingKeys (d : PureDecoder) (keys : List String) : PureDecoder :=
+  { d with step := fun buf complete =>
+      match d.step buf complete with
+      | .done (.map entries) n =>
+        if entries.any (fun (k, _) => match k with
+            | .str s => keys.contains s
+            | _ => false) then .opaque
+        else .done (.map entries) n
+      | other => other }
+
 /-- A decoder as a manifest may name one. -/
 inductive Decoder where
   /-- One of the shipped decoders. -/

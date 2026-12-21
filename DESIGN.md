@@ -215,7 +215,11 @@ bytes, `Transfer-Encoding: chunked` for a body kleis frames again, nothing for n
 body (`Content-Length: 0` where the client sent one) — and a relayed response the
 length kleis keeps to. `Upgrade` may still be named, as `Connection: Upgrade` is
 how an `h2c` or WebSocket upgrade is asked for: kleis strips `Upgrade` whatever
-`Connection` says and forwards no upgrade, so naming it changes nothing. JSON nests at most 128 deep in the reader and long numbers
+`Connection` says and forwards no upgrade, so naming it changes nothing.
+`X-HTTP-Method-Override`, `X-HTTP-Method` and `X-Method-Override` are removed from
+every request as it is read (`Model.Request.ofWire`), passthrough hosts included: a
+server honouring one would run another method than the one decided on, and kleis does
+not know which servers do. JSON nests at most 128 deep in the reader and long numbers
 stay text; a form stops at 4096 pairs; GraphQL and multipart are read without
 rescanning. What is left superlinear is the datalog engine itself, in the number
 of facts — which `maxBodyFacts` bounds: a body near that limit takes up to about
@@ -341,7 +345,7 @@ something its parent would not (§10.3).
 
 ### The guards the authorizer adds
 
-Three **checks**, not policies. A check is order-independent — it must pass
+Four **checks**, not policies. A check is order-independent — it must pass
 whichever `allow` matched — whereas a policy appended after the grant's would
 never be reached once an earlier `allow` had matched:
 
@@ -349,7 +353,14 @@ never be reached once an earlier `allow` had matched:
 check if body_truncated(false);     // a body too large to flatten
 check if body_undecodable(false);   // a body a configured decoder could not read
 reject if operation("unrouted");    // a request no route of the manifest matches
+reject if request_unreadable($s);   // a capture a matching route could read two ways
 ```
+
+`request_unreadable(source)` is asserted when a route matching the request captures
+a header or query parameter the request gives more than once, or a `header_path`
+whose URL is not one on the request's host without dot segments: the origin may read
+it otherwise than the grant's conditions did, so it is refused rather than decided on
+one reading.
 
 `operation("unrouted")` is what a request to a managed service gets when no route
 of its manifest matches; no manifest may emit it. It is there so that a request is
@@ -365,7 +376,12 @@ fact under (`Service.Manifest.lacking`). Datalog cannot ask whether a fact is ab
 so `GET /user` on GitHub carries `request_lacks("repository")`, and a narrowing to
 some repositories refuses it with `reject if request_service("github"),
 request_lacks("repository")` where a reject over `repository($o, $r)` would never
-fire. Being a fact kleis adds, nothing a token or a grant adds can take it away.
+fire. Being a fact kleis adds, nothing a token or a grant adds can take it away. It is
+asserted for `operation` too — a narrowing with `only` refuses a request a route
+matched without naming an operation — and for each predicate in a manifest's `lacks`
+(CalDAV's `destination`, which a spec bounding `path` alone does not admit). The pairing
+runs one way: a line bounding `destination` alone leaves `path`, the source of a copy or a
+move, unbounded.
 
 And one policy, appended last, so that a grant whose policies all fail to match
 denies rather than falling through:
@@ -977,7 +993,7 @@ M1 through M4 of the original plan are implemented and exercised by
 | Rewrite mode (§6.1) | done |
 | `CONNECT` interception (§6.2) | done — local CA, per-SNI leaves, TLS both sides |
 | Transparent mode (§6.3) | not implemented; the same code path minus `CONNECT` |
-| Decoders: `json`, `graphql`, `form`, `multipart`, `git-receive-pack`, `git-upload-pack` | done; a binding may be limited to a route; `refuse` makes the bodies of a media type undecodable, and so refused |
+| Decoders: `json`, `graphql`, `form`, `multipart`, `git-receive-pack`, `git-upload-pack` | done; a binding may be limited to a route, and cover `type/*`; `refuse` makes the bodies of a media type undecodable, and so refused; `refuse_keys` refuses a body with one of the named top-level keys |
 | `exec` decoder | done — a CSV service with a four-line Python decoder is in the tests |
 | Primitive facts, body flattening, routes, manifest rules (§3) | done |
 | Grants, checks, policies, externs, revocation (§4) | done |

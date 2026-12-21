@@ -156,6 +156,12 @@ spec secretary
     allow write, delete where path starts_with "calendars/christian/personal/"
 ```
 
+A CalDAV `MOVE` or `COPY` touches two places: `path`, its source, and `destination`. A line
+bounding `path` and not `destination` admits only requests without a destination, so the bound
+cannot be left through a move; to admit moves within it, bound both
+(`… where path starts_with X and destination starts_with X`). The pairing runs one way: a line
+bounding only `destination` admits copies and moves into it from any `path`.
+
 Each `account` block compiles into one grant (`kleis spec compile secretary` prints it). A
 token names the spec — `kleis token issue --spec secretary` — and the spec is resolved per
 request, so editing it changes what every token naming it may do. Operation names, groups and
