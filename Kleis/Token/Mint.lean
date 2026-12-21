@@ -114,7 +114,11 @@ def ensureIssuerToken (registry : Service.Registry) (issuer : Issuer) : IO (Opti
                           ttl := issuer.tokenTtl, issuer := some issuer.name } with
   | .error e => throw (IO.userError s!"could not mint the credential of issuer `{issuer.name}`: {e}")
   | .ok (token, _) =>
-    if let some parent := (System.FilePath.mk path).parent then IO.FS.createDirAll parent
+    if let some parent := (System.FilePath.mk path).parent then
+      if !(← parent.isDir) then
+        IO.FS.createDirAll parent
+        -- The group the file is shared with must reach it; the daemon's umask is 077.
+        Store.restrict parent "750"
     Store.writeWithMode path (Bytes.ofString (print token ++ "\n")) "640"
     return some path
 

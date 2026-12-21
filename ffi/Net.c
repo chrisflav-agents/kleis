@@ -52,3 +52,16 @@ LEAN_EXPORT lean_obj_res kleis_net_resolve(b_lean_obj_arg host, lean_obj_arg w) 
     freeaddrinfo(res);
     return lean_io_result_mk_ok(arr);
 }
+
+/*
+ * Set the process's file mode creation mask, returning the previous one.  Not name
+ * resolution, but the one other libc call kleis needs that Lean does not expose, and
+ * not worth a library of its own.
+ */
+#include <sys/stat.h>
+
+LEAN_EXPORT lean_obj_res kleis_set_umask(uint32_t mask, lean_obj_arg w) {
+    (void)w;
+    mode_t old = umask((mode_t)mask);
+    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)old));
+}

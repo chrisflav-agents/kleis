@@ -10,10 +10,20 @@ encrypted is the record around them — the name, the service, the provider and
 its settings — because the daemon has to list and route on those without
 unlocking anything, and none of them is a secret.
 
-The record is bound into the ciphertext as associated data.  Moving a
-credential's encrypted material into another record, so that a permissive
-grant's name points at a powerful token, changes the associated data and the
-tag stops verifying.  Encryption alone would not have caught that.
+The record is bound into the ciphertext as associated data: the whole of it —
+name, service, provider, hosts and the provider's configuration (`aadOf`).  A
+record whose material was moved in from another, or whose token endpoint, API
+or command was changed after it was installed, no longer decrypts.  Encryption
+alone would not have caught that.
+
+## Record formats
+
+A record written now is format 3 (`"format": 3`), whose binding covers the
+configuration.  Formats 1 and 2, written before that, bound the name, service,
+provider and (2) hosts but not the configuration; they are still read, and
+are rewritten as format 3 when the credential is next installed or by
+`kleis credential migrate` (`migrate`).  The format is itself bound: a record
+claiming another format than the one it was sealed under does not decrypt.
 
 ## The master key
 
@@ -27,6 +37,9 @@ namespace Kleis
 namespace Credential
 
 open LeanBiscuit
+
+/-- The format records are written in. -/
+def currentFormat : Nat := 3
 
 /-- A stored credential, as it sits on disk. -/
 structure Record where
@@ -54,6 +67,9 @@ structure Record where
   service whose servers vary from account to account (`Extension.dynamicHosts`) it is
   required, so that one server's key is never sent to another. -/
   hosts : List String := []
+  /-- The record format (see the module documentation): 3 for a record written now, whose
+  binding covers `config`; 1 or 2 for one written before, read as `hosts` says. -/
+  format : Nat := currentFormat
   deriving Inhabited
 
 /-- May this credential be spent on a request for this host? The manifest's own binding is
@@ -66,6 +82,7 @@ def Record.toJson (r : Record) : Json :=
   .obj ([("name", .str r.name), ("service", .str r.service), ("provider", .str r.provider),
         ("config", r.config), ("created", .num (toString r.created)),
         ("nonce", .str r.nonce), ("ciphertext", .str r.ciphertext)]
+    ++ (if r.format ≥ 3 then [("format", .num (toString r.format))] else [])
     ++ (if r.hosts.isEmpty then [] else [("hosts", .arr (r.hosts.map Json.str))]))
 
 /-- Read a record from JSON. -/
@@ -77,15 +94,26 @@ def Record.ofJson (j : Json) : Except String Record := do
          config := (j.field? "config").getD (.obj [])
          created := ((j.int? "created").getD 0).toNat
          nonce := ← get "nonce", ciphertext := ← get "ciphertext"
-         hosts := ((j.arr? "hosts").filterMap Json.asString?).map (·.toLower) }
+         hosts := ((j.arr? "hosts").filterMap Json.asString?).map (·.toLower)
+         format := ← match j.field? "format" with
+           | none => pure (if (j.arr? "hosts").isEmpty then 1 else 2)
+           | some f => match f.asInt? with
+             | some 3 => pure 3
+             | _ => throw s!"unknown credential record format `{Json.render f}`" }
 
 /-- What a record's ciphertext is bound to.  Changing any of it invalidates the
-tag, so material cannot be moved between records. -/
-private def aadOf (r : Record) : Bytes :=
-  -- The hosts are bound too, when there are any, so that editing a record to send its
-  -- material somewhere else breaks the tag. A record without them keeps the v1 binding,
-  -- which is what every record installed before hosts existed was sealed under.
-  if r.hosts.isEmpty then
+tag, so material cannot be moved between records, nor a record's configuration
+— where its secret is sent, what is run to obtain it — changed under it. -/
+def aadOf (r : Record) : Bytes :=
+  -- Format 3 binds everything but the nonce and ciphertext, as one canonical JSON
+  -- rendering: the configuration as it is stored, field order included.
+  if r.format ≥ 3 then
+    Bytes.ofString ("kleis/credential/v3\n" ++ Json.render (.obj [
+      ("name", .str r.name), ("service", .str r.service), ("provider", .str r.provider),
+      ("hosts", .arr (r.hosts.map Json.str)), ("config", r.config),
+      ("created", .num (toString r.created))]))
+  -- Formats 1 and 2, as they were sealed: 2 bound the hosts, 1 had none to bind.
+  else if r.hosts.isEmpty then
     Bytes.ofString s!"kleis/credential/v1\n{r.name}\n{r.service}\n{r.provider}"
   else
     Bytes.ofString s!"kleis/credential/v2\n{r.name}\n{r.service}\n{r.provider}\n{",".intercalate r.hosts}"
@@ -124,14 +152,15 @@ def pathOf (name : String) : IO System.FilePath := do
   let digest := Bytes.toHex (Bytes.take (Sha256.hash (Bytes.ofString name)) 16)
   return (← Dirs.credentials) / s!"{digest}.json"
 
-/-- Install a credential, replacing any of the same name. -/
+/-- Install a credential, replacing any of the same name, in the current format. -/
 def save (name service provider : String) (config : Json) (material : Secret)
-    (hosts : List String := []) : IO Unit := do
+    (hosts : List String := []) (created : Option Nat := none) : IO Unit := do
   let key ← masterKey
   let nonce ← Store.randomBytes 12
   let skeleton : Record :=
-    { name, service, provider, config, created := ← Store.now
-      nonce := Bytes.toHex nonce, ciphertext := "", hosts := hosts.map (·.toLower) }
+    { name, service, provider, config, created := ← created.getDM Store.now
+      nonce := Bytes.toHex nonce, ciphertext := "", hosts := hosts.map (·.toLower)
+      format := currentFormat }
   let sealed := Aead.encrypt key nonce (aadOf skeleton) (Secret.reveal material)
   let record := { skeleton with ciphertext := Bytes.toHex sealed }
   Store.writeSecret (← pathOf name) (Bytes.ofString (Json.render record.toJson))
@@ -212,6 +241,25 @@ def unlock (r : Record) : IO Secret := do
   | some plain => return Secret.ofBytes plain
   | none => throw (IO.userError
       s!"the credential `{r.name}` could not be decrypted: wrong master key, or the file was altered")
+
+/-- Rewrite every installed credential still in an older format (`Record.format`) in the
+current one, after checking that it decrypts under the binding it was sealed with.  The
+names rewritten, and those that would not decrypt — left as they are — with the reason. -/
+def migrate : IO (List String × List (String × String)) := do
+  let mut done : List String := []
+  let mut failed : List (String × String) := []
+  for f in ← Store.listFiles (← Dirs.credentials) "json" do
+    let some text ← Store.read? f | continue
+    match Json.parse text >>= fun j => Record.ofJson j with
+    | .error e => failed := failed ++ [(f.toString, e)]
+    | .ok r =>
+      if r.format ≥ currentFormat then continue
+      try
+        let material ← unlock r
+        save r.name r.service r.provider r.config material r.hosts (created := some r.created)
+        done := done ++ [r.name]
+      catch e => failed := failed ++ [(r.name, toString e)]
+  return (done, failed)
 
 /-- Remove a credential. -/
 def remove (name : String) : IO Bool := do

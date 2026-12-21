@@ -97,10 +97,13 @@ private def execSecret (config : Json) (material : Secret) : IO Live := do
   stdin.write (Secret.reveal material)
   stdin.flush
   let out ← child.stdout.readToEnd
-  let err ← child.stderr.readToEnd
+  -- Read so that the command cannot block on a full pipe, but not reported: what a command
+  -- that handles a secret writes there may include it, and the error goes to logs and
+  -- to the client.
+  let _ ← child.stderr.readToEnd
   let code ← child.wait
   if code != 0 then
-    throw (IO.userError s!"`{command}` failed with status {code}: {Str.trim err}")
+    throw (IO.userError s!"`{command}` failed with status {code}")
   let lifetime := ((config.int? "lifetime").getD 0).toNat
   let expires ← if lifetime == 0 then pure none else do pure (some ((← Store.now) + lifetime))
   return { secret := Secret.ofString (Str.trim out), expires }

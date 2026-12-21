@@ -134,29 +134,38 @@ def connect (host : String) (port : UInt16) (idleSeconds : Nat := 0) : IO Stream
   | some e => throw e
   | none => throw (IO.userError s!"`{host}` resolved to no usable address")
 
-/-- Whether an IPv4 address, by its first two octets, is internal; see `isInternal`. -/
-def isInternalV4 (b0 b1 : Nat) : Bool :=
+/-- Whether an IPv4 address, by its octets, is internal; see `isInternal`. -/
+def isInternalV4 (b0 b1 b2 : Nat) : Bool :=
     b0 == 0 || b0 == 10 || b0 == 127 || (b0 == 169 && b1 == 254)
       || (b0 == 172 && 16 ≤ b1 && b1 ≤ 31) || (b0 == 192 && b1 == 168)
-      || (b0 == 100 && 64 ≤ b1 && b1 ≤ 127) || b0 ≥ 224
+      || (b0 == 100 && 64 ≤ b1 && b1 ≤ 127)
+      -- 192.0.0.0/24, IETF protocol assignments; 198.18.0.0/15, benchmarking
+      || (b0 == 192 && b1 == 0 && b2 == 0) || (b0 == 198 && (b1 == 18 || b1 == 19))
+      || b0 ≥ 224
 
 /-- Is an address one only this host or its own network should reach — loopback,
-private, link-local, carrier-grade NAT, unspecified, multicast, unique-local, or
-an IPv4 address mapped into IPv6 that is one of those?  What a blind tunnel must
-not be let at by default: the daemon's own host, a cloud metadata service, the
-deployment's internal network. -/
+private, link-local, carrier-grade NAT, benchmarking, protocol assignments, unspecified,
+multicast, unique-local, or an address that carries an IPv4 address and so may lead to
+one of those: IPv4-mapped and -compatible, NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`),
+the last two internal whatever they carry, since where they lead is up to a translator?
+What a blind tunnel must not be let at by default: the daemon's own host, a cloud
+metadata service, the deployment's internal network. -/
 def isInternal : Std.Net.SocketAddress → Bool
-  | .v4 a => isInternalV4 a.addr.octets[0].toNat a.addr.octets[1].toNat
+  | .v4 a => isInternalV4 a.addr.octets[0].toNat a.addr.octets[1].toNat a.addr.octets[2].toNat
   | .v6 a =>
     let s := a.addr.segments
     let first := s[0].toNat
     let allZeroUpTo (n : Nat) := (List.range n).all fun i => (s[i]?.map (·.toNat)).getD 0 == 0
+    let embedded := isInternalV4 (s[6].toNat / 256) (s[6].toNat % 256) (s[7].toNat / 256)
     -- ::, ::1
     (allZeroUpTo 7 && s[7].toNat ≤ 1)
       -- fc00::/7, fe80::/10, ff00::/8
       || (first &&& 0xfe00) == 0xfc00 || (first &&& 0xffc0) == 0xfe80 || (first &&& 0xff00) == 0xff00
-      -- ::ffff:a.b.c.d, judged as the IPv4 address it is
-      || (allZeroUpTo 5 && s[5].toNat == 0xffff && isInternalV4 (s[6].toNat / 256) (s[6].toNat % 256))
+      -- ::ffff:a.b.c.d and ::a.b.c.d, judged as the IPv4 address they are
+      || (allZeroUpTo 5 && (s[5].toNat == 0xffff || s[5].toNat == 0) && embedded)
+      -- 64:ff9b::/96, 2002::/16
+      || (first == 0x64 && s[1].toNat == 0xff9b && (List.range 4).all (fun i => s[i + 2]!.toNat == 0))
+      || first == 0x2002
 
 /-- Connect to a host, but only to the addresses `allow` accepts.
 

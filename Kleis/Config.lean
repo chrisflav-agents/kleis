@@ -160,6 +160,10 @@ structure Config where
   goes silent otherwise holds a thread, two descriptors and its buffers for as long as
   the daemon runs. -/
   idleTimeoutSeconds : Nat := 300
+  /-- How many client connections are served at once.  One past it is answered 503 and
+  closed: each holds a thread, and without a bound a burst of them would hold as many
+  as it liked. -/
+  maxConnections : Nat := 1024
   /-- Whether to write an audit record for every decision. -/
   audit : Bool := true
   /-- Hosts no manifest claims that a bearer may still reach through this
@@ -194,6 +198,11 @@ structure Config where
   /-- Requests held for approval. -/
   approvals : ApprovalConfig := {}
   deriving Repr, Inhabited
+
+/-- The address listened on, as it is written in a URL: an IPv6 address in brackets. -/
+def Config.listenAuthority (c : Config) : String :=
+  if c.listenHost.contains ':' then s!"[{c.listenHost}]:{c.listenPort}"
+  else s!"{c.listenHost}:{c.listenPort}"
 
 /-- The origin the approval page is served from. -/
 def Config.approvalOrigin (c : Config) : String :=
@@ -245,13 +254,35 @@ private def issuerOf (j : Json) : Except String Issuer := do
   pure { name, grants := strings "grants", facts, maxTtl, tokenFile := j.str? "token_file", tokenTtl
          specs := strings "specs" }
 
+/-- Read `listen`: `host:port`, `[v6]:port`, or a bare host on port 8080.  A port that is not
+a number from 0 to 65535 is an error, not a silent 8080 or a port taken modulo 65536. -/
+def parseListen (listen : String) : Except String (String × Nat) := do
+  let (host, port) ← if listen.startsWith "[" then
+      match Str.splitOnce? (Str.stripPrefix listen "[") "]" with
+      | some (h, "") => pure (h, none)
+      | some (h, rest) =>
+        if rest.startsWith ":" then pure (h, some (Str.stripPrefix rest ":"))
+        else throw s!"`listen = \"{listen}\"`: expected `[address]:port`"
+      | none => throw s!"`listen = \"{listen}\"`: an unclosed `[`"
+    else match Str.splitOnce? listen ":" with
+      | some (h, p) =>
+        if p.contains ':' then
+          throw s!"`listen = \"{listen}\"`: an IPv6 address is written `[address]:port`"
+        else pure (h, some p)
+      | none => pure (listen, none)
+  if host.isEmpty then throw s!"`listen = \"{listen}\"`: no address"
+  match port with
+  | none => pure (host, 8080)
+  | some p =>
+    match p.toNat? with
+    | some n => if n ≤ 65535 && Str.isDigits p then pure (host, n)
+                else throw s!"`listen = \"{listen}\"`: `{p}` is not a port"
+    | none => throw s!"`listen = \"{listen}\"`: `{p}` is not a port"
+
 /-- Read a configuration from TOML. -/
 def Config.ofToml (source : String) : Except String Config := do
   let j ← Toml.parse source
-  let listen := (j.str? "listen").getD "127.0.0.1:8080"
-  let (host, port) := match Str.splitOnce? listen ":" with
-    | some (h, p) => (h, (p.toNat?.getD 8080))
-    | none => (listen, 8080)
+  let (host, port) ← parseListen ((j.str? "listen").getD "127.0.0.1:8080")
   let mode ← match (j.str? "mode").getD "both" with
     | "connect" => pure Mode.connect
     | "rewrite" => pure Mode.rewrite
@@ -294,6 +325,7 @@ def Config.ofToml (source : String) : Except String Config := do
     maxRequestsPerConnection := ((limits.int? "max_requests_per_connection").getD 100).toNat
     upstreamIdleSeconds := ((limits.int? "upstream_idle_seconds").getD 30).toNat
     idleTimeoutSeconds := ((limits.int? "idle_timeout_seconds").getD 300).toNat
+    maxConnections := ((limits.int? "max_connections").getD 1024).toNat
     audit := (j.bool? "audit").getD true
     passthrough := (j.arr? "passthrough").filterMap Json.asString?
     passthroughPorts := match (j.arr? "passthrough_ports").filterMap Json.asInt? with

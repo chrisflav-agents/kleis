@@ -212,6 +212,31 @@ private def bareValue (p : P) : Except String (Json × P) :=
       if raw.any (fun c => c == '-' || c == ':') then .ok (.str raw, p)
       else .ok (.num cleaned, p)
 
+/-- Set `key` to `v` at `path`, creating tables on the way and descending into
+the last element of any array of tables.  A key already set is an error, as TOML
+says: a document that set one twice would otherwise mean whichever came last. -/
+private def setIn : Json → List String → String → Json → Except String Json
+  | .obj fields, [], k, v =>
+    if fields.any (fun (k', _) => k' == k) then throw s!"the key `{k}` is defined twice"
+    else .ok (.obj (fields ++ [(k, v)]))
+  | .obj fields, step :: rest, k, v =>
+    match fields.find? (fun (k', _) => k' == step) with
+    | some (_, .obj sub) => do
+      let sub ← setIn (.obj sub) rest k v
+      .ok (.obj (fields.map fun (k', v') => if k' == step then (k', sub) else (k', v')))
+    | some (_, .arr elems) => do
+      match elems.getLast? with
+      | none => throw s!"`{step}` is an empty array of tables"
+      | some last => do
+        let last ← setIn last rest k v
+        let elems := elems.dropLast ++ [last]
+        .ok (.obj (fields.map fun (k', v') => if k' == step then (k', .arr elems) else (k', v')))
+    | some _ => throw s!"`{step}` is a value, not a table"
+    | none => do
+      let sub ← setIn (.obj []) rest k v
+      .ok (.obj (fields ++ [(step, sub)]))
+  | _, _, _, _ => throw "expected a table"
+
 mutual
 
 /-- Read any value. -/
@@ -274,11 +299,13 @@ private def inlineTable (p : P) (fuel : Nat) (acc : List (String × Json)) :
         | some '=' => pure (adv p)
         | _ => throw s!"expected `=` at offset {p.pos}"
       let (v, p) ← value p fuel
-      let entry := (ks.getLastD "", ks.dropLast.foldr (init := v) fun k acc => .obj [(k, acc)])
+      -- Through `setIn`, so that dotted keys share their tables and a key set twice is refused.
+      let table ← setIn (.obj acc.reverse) ks.dropLast (ks.getLastD "") v
+      let acc := match table with | .obj fs => fs.reverse | _ => acc
       let p := skipInline p
       match peek? p with
-      | some ',' => inlineTable (adv p) fuel (entry :: acc)
-      | some '}' => pure (.obj (entry :: acc).reverse, adv p)
+      | some ',' => inlineTable (adv p) fuel acc
+      | some '}' => pure (.obj acc.reverse, adv p)
       | _ => throw s!"expected `,` or `}}` at offset {p.pos}"
 
 end
@@ -289,31 +316,6 @@ TOML is written as a sequence of edits to a tree, so reading one means applying
 them in order.  Navigating a path descends into the *last* element of an array
 of tables, which is what makes a `[[route]]` header extend the array rather
 than replace it. -/
-
-/-- Set `key` to `v` at `path`, creating tables on the way and descending into
-the last element of any array of tables. -/
-private def setIn : Json → List String → String → Json → Except String Json
-  | .obj fields, [], k, v =>
-    .ok (.obj (if fields.any (fun (k', _) => k' == k)
-      then fields.map (fun (k', v') => if k' == k then (k', v) else (k', v'))
-      else fields ++ [(k, v)]))
-  | .obj fields, step :: rest, k, v =>
-    match fields.find? (fun (k', _) => k' == step) with
-    | some (_, .obj sub) => do
-      let sub ← setIn (.obj sub) rest k v
-      .ok (.obj (fields.map fun (k', v') => if k' == step then (k', sub) else (k', v')))
-    | some (_, .arr elems) => do
-      match elems.getLast? with
-      | none => throw s!"`{step}` is an empty array of tables"
-      | some last => do
-        let last ← setIn last rest k v
-        let elems := elems.dropLast ++ [last]
-        .ok (.obj (fields.map fun (k', v') => if k' == step then (k', .arr elems) else (k', v')))
-    | some _ => throw s!"`{step}` is a value, not a table"
-    | none => do
-      let sub ← setIn (.obj []) rest k v
-      .ok (.obj (fields ++ [(step, sub)]))
-  | _, _, _, _ => throw "expected a table"
 
 /-- Append an empty table to the array at `path ++ [k]`. -/
 private def pushIn : Json → List String → String → Except String Json
@@ -351,7 +353,7 @@ private def ensureIn (root : Json) (path : List String) : Except String Json :=
     let parent := path.dropLast
     match root with
     | .obj _ => do
-      -- `setIn` would overwrite; only create when nothing is there.
+      -- `setIn` would refuse a key already there; only create when nothing is.
       let existing := path.foldl (init := some root) fun acc step =>
         acc.bind fun j => match j with
           | .obj fs => (fs.find? fun (k', _) => k' == step).map (·.2)

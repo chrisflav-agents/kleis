@@ -93,20 +93,48 @@ def openOrigin (clientCtx : Tls.Context) (scheme host : String) (port : UInt16)
     | none => Tcp.connect host port idleSeconds
   if scheme == "https" then tlsClient clientCtx raw host else pure raw
 
-/-- Make one request and read the response. -/
-def fetch (clientCtx : Tls.Context) (method url : String)
-    (headers : Http.Headers := #[]) (body : Bytes := ByteArray.empty)
-    (maxBody : Nat := 1048576) (idleSeconds : Nat := 60) : IO Fetched := do
-  let (scheme, rest) :=
-    if url.startsWith "https://" then ("https", Str.stripPrefix url "https://")
-    else if url.startsWith "http://" then ("http", Str.stripPrefix url "http://")
-    else ("https", url)
+/-- Where a URL the daemon calls itself points: scheme, authority, host, port and target.
+
+These calls carry secrets — a refresh token, a client secret, a GitHub App's signed token —
+so the URL must be `https`.  Plain `http` is accepted only to a loopback host, and only when
+`plainLoopback` says so (`KLEIS_FETCH_PLAIN_LOOPBACK=1`), for a test against a local
+stand-in. -/
+def fetchTarget? (url : String) (plainLoopback : Bool := false) :
+    Except String (String × String × String × Nat × String) := do
+  let (scheme, rest) ←
+    if url.startsWith "https://" then pure ("https", Str.stripPrefix url "https://")
+    else if url.startsWith "http://" then pure ("http", Str.stripPrefix url "http://")
+    else throw s!"`{url}` is not an https URL"
   let (authority, target) := match Str.splitOnce? rest "/" with
     | some (a, p) => (a, "/" ++ p)
     | none => (rest, "/")
-  let (host, port) := match Str.splitOnce? authority ":" with
-    | some (h, p) => (h, (p.toNat?.getD (if scheme == "https" then 443 else 80)))
-    | none => (authority, if scheme == "https" then 443 else 80)
+  let defaultPort := if scheme == "https" then 443 else 80
+  let (host, port) ← if authority.startsWith "[" then
+      match Str.splitOnce? (Str.stripPrefix authority "[") "]" with
+      | some (h, "") => pure (h, some defaultPort)
+      | some (h, p) => pure (h, if p.startsWith ":" then (Str.stripPrefix p ":").toNat? else none)
+      | none => throw s!"`{url}` has a malformed host"
+    else match Str.splitOnce? authority ":" with
+      | some (h, p) => pure (h, p.toNat?)
+      | none => pure (authority, some defaultPort)
+  let some port := port | throw s!"`{url}` has a malformed port"
+  if host.isEmpty || port == 0 || port > 65535 then throw s!"`{url}` has no usable host and port"
+  if host.any fun (c : Char) => c.toNat ≤ 0x20 || c.toNat ≥ 0x7f || "@\\?#".contains c then
+    throw s!"`{url}` has a malformed host"
+  if scheme == "http" then
+    let loopback := ["localhost", "127.0.0.1", "::1"].contains host.toLower
+    if !(plainLoopback && loopback) then
+      throw s!"`{url}` is not https: a secret is never sent in the clear"
+  return (scheme, authority, host, port, target)
+
+/-- Make one request and read the response.  The URL must be https (`fetchTarget?`). -/
+def fetch (clientCtx : Tls.Context) (method url : String)
+    (headers : Http.Headers := #[]) (body : Bytes := ByteArray.empty)
+    (maxBody : Nat := 1048576) (idleSeconds : Nat := 60) : IO Fetched := do
+  let plainLoopback := (← IO.getEnv "KLEIS_FETCH_PLAIN_LOOPBACK") == some "1"
+  let (scheme, authority, host, port, target) ← match fetchTarget? url plainLoopback with
+    | .ok t => pure t
+    | .error e => throw (IO.userError e)
   let stream ← openOrigin clientCtx scheme host (UInt16.ofNat port) (idleSeconds := idleSeconds)
   try
     let headers := headers

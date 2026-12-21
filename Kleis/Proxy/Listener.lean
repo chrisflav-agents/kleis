@@ -23,22 +23,51 @@ def log (message : String) : IO Unit := do
   h.putStrLn message
   h.flush
 
+/-- How many connections are being served, against how many may be. -/
+structure Slots where
+  /-- Connections being served. -/
+  used : IO.Ref Nat
+  /-- The most that may be. -/
+  cap : Nat
+
+/-- No connection served yet. -/
+def Slots.create (cap : Nat) : IO Slots := do return { used := ← IO.mkRef 0, cap }
+
+/-- Take a slot, if one is free. -/
+def Slots.take (s : Slots) : IO Bool :=
+  s.used.modifyGet fun n => if n < s.cap then (true, n + 1) else (false, n)
+
+/-- Give a slot back. -/
+def Slots.release (s : Slots) : IO Unit := s.used.modify (· - 1)
+
 /-- Accept connections until the process ends.
 
 `partial` because it genuinely does not terminate: a daemon's accept loop has
 no measure that decreases.  This is the boundary the design draws — everything
 from `Kleis.Model` through `Kleis.Policy` is total, and the loops that are not
 are the ones whose whole purpose is to run forever. -/
-partial def acceptLoop (ctx : Context) (server : Std.Internal.UV.TCP.Socket) : IO Unit := do
+partial def acceptLoop (ctx : Context) (slots : Slots)
+    (server : Std.Internal.UV.TCP.Socket) : IO Unit := do
   let client ← Net.Tcp.accept server ctx.config.idleTimeoutSeconds
   let peer := client.describe
-  let _ ← IO.asTask (prio := .dedicated) do
-    try
-      handleConnection ctx client peer
-    catch e =>
-      log s!"kleis: {peer}: {e}"
-    try client.close catch _ => pure ()
-  acceptLoop ctx server
+  if ← slots.take then
+    let _ ← IO.asTask (prio := .dedicated) do
+      try
+        handleConnection ctx client peer
+      catch e =>
+        log s!"kleis: {peer}: {e}"
+      try client.close catch _ => pure ()
+      slots.release
+  else
+    -- Answered on a task of its own, so that a client that does not read cannot stall
+    -- the accept loop; the idle timeout ends it if it never does.
+    let _ ← IO.asTask do
+      try
+        client.write (Http.simpleResponse 503 "text/plain" "too many connections\n")
+      catch _ => pure ()
+      try client.close catch _ => pure ()
+    log s!"kleis: {peer}: refused, {slots.cap} connections are already being served"
+  acceptLoop ctx slots server
 
 /-- Serve until the process ends. -/
 def serve (ctx : Context) : IO Unit := do
@@ -50,7 +79,7 @@ def serve (ctx : Context) : IO Unit := do
   log s!"kleis: {registry.manifests.size} service(s), {registry.grants.size} grant(s)"
   for m in registry.manifests do
     log s!"kleis:   {m.name} → {String.intercalate ", " m.hosts}"
-  acceptLoop ctx server
+  acceptLoop ctx (← Slots.create ctx.config.maxConnections) server
 
 end Proxy
 end Kleis

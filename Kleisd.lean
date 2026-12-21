@@ -27,6 +27,10 @@ def main (argv : List String) : IO UInt32 := do
     IO.println "kleisd — the kleis daemon\n\nusage: kleisd [--check]\n\n\
       --check  load everything and report, without listening"
     return 0
+  -- Nothing the daemon creates is anybody else's business: a file is created owner-only
+  -- before anything restricts it further, so there is no moment at which it is not.
+  -- What is meant to be shared (`Store.writePublic`, an issuer's token file) says so.
+  let _ ← Store.setUmask 0o077
   try
     let config ← loadConfig
     let ctx ← Proxy.Context.create config
@@ -45,6 +49,12 @@ def main (argv : List String) : IO UInt32 := do
           Proxy.log s!"kleisd:   credential {r.name} ← {file}{if present then "" else " (MISSING)"}"
       Proxy.log "kleisd: configuration is loadable"
       return 0
+    -- A credential in an older record format works, but its configuration is not bound
+    -- to its material until it is rewritten.
+    for r in ← Credential.list do
+      if r.secretFile.isNone && r.format < Credential.currentFormat then
+        Proxy.log s!"kleisd: credential {r.name} is in record format {r.format}, whose \
+          configuration is not authenticated; run `kleis credential migrate`"
     -- The issuers whose credentials this daemon keeps for them; see `Issuer.tokenFile`.
     let registry ← ctx.registry.get
     for issuer in config.issuers do
