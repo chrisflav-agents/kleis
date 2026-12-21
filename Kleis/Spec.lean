@@ -67,13 +67,15 @@ compiles to an approval, never to a reject.)
 
 A group may refuse some requests of an operation it names: GitHub's `read` admits a GraphQL
 document only if every operation in it is a query. That is a `reject if` too, and so every line
-of the block admitting the operation must name the same group; a line naming the operation
-itself beside it is a load error.
+of the block admitting the operation must name the same group; an `allow` line naming the
+operation itself beside it is a load error. An `approve` line may: what the group refuses is then
+held rather than refused, so `allow read` with `approve graphql` runs queries and holds mutations.
 
 A field may be paired with another that names a second place the same request touches —
 CalDAV's `path` with `destination`, the target of a copy or a move. A line bounding the one and
 not the other admits only requests without the other (`request_lacks`), so that a bound on
-`path` is not stepped around through `destination`.
+`path` is not stepped around through `destination`. The pairing is one way: a line bounding
+`destination` alone leaves `path`, the source of a copy or a move, unbounded.
 
 `all` is compiled as a `reject if` (biscuit has no negation in rule bodies, and a check over one
 fact per value cannot say "every"). A reject applies to the whole grant, not one line, so an
@@ -441,7 +443,7 @@ def compileAccount (spec : String) (a : Account) (record : Credential.Record)
   let mut expanded : Array (Allow × List String) := #[]
   -- Each operation a line admits, with what the name admitting it refuses of it (a group's
   -- `refuse`), the name and the line.
-  let mut admitted : Array (String × Option String × String × Nat) := #[]
+  let mut admitted : Array (String × Option String × String × Nat × Bool) := #[]
   for al in allows do
     let mut ops : List String := []
     for o in al.ops do
@@ -450,23 +452,32 @@ def compileAccount (spec : String) (a : Account) (record : Credential.Record)
         ops := ops ++ os
         let refuse := ((ext.groups.find? (·.name == o)).map (·.refuse)).getD []
         for op in os do
-          admitted := admitted.push (op, (refuse.find? (·.1 == op)).map (·.2), o, al.line)
+          admitted := admitted.push (op, (refuse.find? (·.1 == op)).map (·.2), o, al.line, al.approve)
       | none => throw (here al.line
           s!"`{o}` is neither an operation of `{ext.service}` nor a group it defines")
     expanded := expanded.push (al, ops.eraseDups)
   -- What a group refuses of an operation is a reject, and so applies to the whole account: every
   -- line admitting the operation must refuse the same, or one would be narrowed by another.
+  -- Unless only `approve` lines admit it without the refusal: then what the refusal matches is
+  -- held for approval rather than refused, like a failing `all` condition below (`allow read`
+  -- with `approve graphql` holds mutations).
   let mut refusals : Array (String × String) := #[]
-  for (op, refuse, name, line) in admitted do
-    if let some b := refuse then
-      for (op', refuse', name', line') in admitted do
-        if op' == op && refuse' != some b then
-          throw (here line' s!"`{name'}` admits `{op}` without what `{name}` refuses of it (line {line}: {b}), and a refusal applies to the whole account; name the same group on both lines, or write the rules in `datalog`")
-      if !refusals.contains (op, b) then refusals := refusals.push (op, b)
-  let mut rejects : Array String := #[]
   -- The bodies of `all` conditions of `allow` lines that an `approve` line shares operations
-  -- with: what fails one is held rather than refused.
+  -- with, and of refusals an `approve` line admits past: what matches one is held rather than
+  -- refused.
   let mut failing : Array String := #[]
+  for (op, refuse, name, line, _) in admitted do
+    if let some b := refuse then
+      let without := admitted.filter fun (op', refuse', _, _, _) => op' == op && refuse' != some b
+      for (_, _, name', line', approve') in without do
+        if !approve' then
+          throw (here line' s!"`{name'}` admits `{op}` without what `{name}` refuses of it (line {line}: {b}), and a refusal applies to the whole account; name the same group on both lines, write the rules in `datalog`, or admit `{op}` past the refusal on an `approve` line")
+      if without.isEmpty then
+        if !refusals.contains (op, b) then refusals := refusals.push (op, b)
+      else
+        let f := s!"operation({quote op}), {b}"
+        if !failing.contains f then failing := failing.push f
+  let mut rejects : Array String := #[]
   let anyApprove := expanded.any (·.1.approve)
   for h : n in [0:expanded.size] do
     let (al, ops) := expanded[n]

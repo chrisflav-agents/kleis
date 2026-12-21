@@ -341,6 +341,18 @@ def Manifest.decoderFor (m : Manifest) (contentType : Option String)
       | some d => .pure (if refuseKeys.isEmpty then d else d.refusingKeys refuseKeys)
       | none => .opaque
 
+/-- The decoder for a request's body, from its `Content-Type` fields. A request with more than
+one, where any of them would be read by a configured decoder, gets `refuseDecoder`: its body is
+undecodable and refused, rather than read as the first while the origin may read another. -/
+def Manifest.decoderOfHeaders (m : Manifest) (headers : Http.Headers)
+    (request : Option Model.Request := none) : Wire.Decoder :=
+  match (Http.Headers.findAll headers "content-type").toList with
+  | [] => m.decoderFor none request
+  | [c] => m.decoderFor (some c) request
+  | cs =>
+    if cs.any (fun c => (m.decoderFor (some c) request).configured) then .pure Wire.refuseDecoder
+    else .opaque
+
 /-- The facts and rules a manifest contributes to an authorizer, given a
 request and its decoded body. -/
 def Manifest.contribute (m : Manifest) (r : Model.Request) (body : Option LeanBiscuit.Datalog.Value) :

@@ -215,7 +215,11 @@ bytes, `Transfer-Encoding: chunked` for a body kleis frames again, nothing for n
 body (`Content-Length: 0` where the client sent one) — and a relayed response the
 length kleis keeps to. `Upgrade` may still be named, as `Connection: Upgrade` is
 how an `h2c` or WebSocket upgrade is asked for: kleis strips `Upgrade` whatever
-`Connection` says and forwards no upgrade, so naming it changes nothing. JSON nests at most 128 deep in the reader and long numbers
+`Connection` says and forwards no upgrade, so naming it changes nothing.
+`X-HTTP-Method-Override`, `X-HTTP-Method` and `X-Method-Override` are removed from
+every request as it is read (`Model.Request.ofWire`), passthrough hosts included: a
+server honouring one would run another method than the one decided on, and kleis does
+not know which servers do. JSON nests at most 128 deep in the reader and long numbers
 stay text; a form stops at 4096 pairs; GraphQL and multipart are read without
 rescanning. What is left superlinear is the datalog engine itself, in the number
 of facts — which `maxBodyFacts` bounds: a body near that limit takes up to about
@@ -375,7 +379,9 @@ request_lacks("repository")` where a reject over `repository($o, $r)` would neve
 fire. Being a fact kleis adds, nothing a token or a grant adds can take it away. It is
 asserted for `operation` too — a narrowing with `only` refuses a request a route
 matched without naming an operation — and for each predicate in a manifest's `lacks`
-(CalDAV's `destination`, which a spec bounding `path` alone does not admit).
+(CalDAV's `destination`, which a spec bounding `path` alone does not admit). The pairing
+runs one way: a line bounding `destination` alone leaves `path`, the source of a copy or a
+move, unbounded.
 
 And one policy, appended last, so that a grant whose policies all fail to match
 denies rather than falling through:

@@ -204,10 +204,12 @@ private def lookup? (v : Value) : List String → Option Value
 /-- The path of a URL or absolute path naming a resource on the request's own host, as the
 segments a route would match: `none` if it names another host, or has a segment the request
 model refuses in a path (`Model.Request.ofWire`): a dot segment, an encoded separator, a control
-character. -/
+character. Also `none` for what the segments would not show as the origin reads it: a query or
+fragment, and an empty segment (`a//b`), which also rules out a network-path reference
+(`//host/x`) that an origin may resolve to another host. -/
 def urlPathOn (r : Model.Request) (url : String) : Option String := do
   let url := Str.trim url
-  if url.any (fun c => c == '#' || c.toNat < 0x20 || c.toNat == 0x7f) then none
+  if url.any (fun c => c == '#' || c == '?' || c.toNat < 0x20 || c.toNat == 0x7f) then none
   let path ←
     if url.startsWith "/" then some url
     else
@@ -221,6 +223,7 @@ def urlPathOn (r : Model.Request) (url : String) : Option String := do
         | none => authority
       if Str.toLowerAscii host != r.host then none
       some path
+  if (path.splitOn "//").length > 1 then none
   let segments := Str.pathSegments path
   if segments.any (fun seg => seg == "." || seg == ".." ||
       seg.any (fun c => c == '/' || c == '\\' || c.toNat < 0x20 || c.toNat == 0x7f)) then none

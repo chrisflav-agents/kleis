@@ -18,7 +18,7 @@ hosts   = "fixed"
 #
 # `read` is read-only: through it, a GraphQL document runs only if every operation in it is a
 # query (`refuse`). A spec that names `graphql` itself admits mutations too, and may not name it
-# beside `read`.
+# beside `read` on an `allow` line; `approve graphql` beside `allow read` holds mutations.
 
 [groups]
 read   = { operations = ["discover", "fetch", "read", "download", "api_read", "graphql"], phrase = "clone, fetch and read repositories and the API, and run GraphQL queries (not mutations)", refuse = { graphql = 'graphql_operation($t), $t != "query"' } }

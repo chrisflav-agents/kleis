@@ -105,6 +105,27 @@ def decisionTests : IO Unit := do
     (spentOn (choose regW tokW "POST" "api.github.com" "/graphql"
       ("{\"query\":" ++ jsonString "mutation { addStar(input: {}) { clientMutationId } }" ++ "}")
       (some "application/json"))) (some "github/bot")
+  let narrowedTo (lines : List String) : IO Biscuit := do
+    match Narrow.compile regW lines with
+    | .ok cs => tokenFor "writer" cs
+    | .error e => throw (IO.userError e)
+  let gqlAs (t : Biscuit) (d : String) :=
+    spentOn (choose regW t "POST" "api.github.com" "/graphql" ("{\"query\":" ++ jsonString d ++ "}")
+      (some "application/json"))
+  let tokR ← narrowedTo ["github: only read"]
+  checkEq "narrowed by `only read`, it runs a query"
+    (gqlAs tokR "query { viewer { login } }") (some "github/bot")
+  checkEq "and no mutation" (gqlAs tokR "mutation { addStar(input: {}) { clientMutationId } }") none
+  let tokRG ← narrowedTo ["github: only read, graphql"]
+  checkEq "narrowed by `only read, graphql`, it runs a mutation"
+    (gqlAs tokRG "mutation { addStar(input: {}) { clientMutationId } }") (some "github/bot")
+  checkEq "`only read` on another line still refuses it"
+    (gqlAs (← narrowedTo ["github: only read, graphql", "github: only read"])
+      "mutation { addStar(input: {}) { clientMutationId } }") none
+  checkEq "two `Content-Type` fields are refused"
+    (spentOn (choose regW tokW "POST" "api.github.com" "/graphql"
+      ("{\"query\":" ++ jsonString "query { viewer { login } }" ++ "}") (some "application/json")
+      [] #[("content-type", "application/json")])) none
   let refusedAt (name src needle : String) : IO Unit := do
     match ← loadError src with
     | some e => check name ((e.splitOn needle).length > 1) e
@@ -113,8 +134,25 @@ def decisionTests : IO Unit := do
     "spec s\n  max_ttl 1h\n  account github/bot\n    allow read\n    allow graphql\n" "refuses"
   refusedAt "on the same line too"
     "spec s\n  max_ttl 1h\n  account github/bot\n    allow read, graphql\n" "refuses"
-  refusedAt "and on an `approve` line"
-    "spec s\n  max_ttl 1h\n  account github/bot\n    allow read\n    approve graphql\n" "refuses"
+  refusedAt "and on an `approve` line beside an `allow` line naming `graphql`"
+    "spec s\n  max_ttl 1h\n  account github/bot\n    allow read\n    allow graphql\n    approve graphql\n" "refuses"
+  let holder := "spec holder\n  max_ttl 1h\n  account github/bot\n    allow read\n    approve graphql\n"
+  let regH ← worldWith [holder]
+  let tokH ← tokenFor "holder"
+  let gqlH (d : String) :=
+    choose regH tokH "POST" "api.github.com" "/graphql" ("{\"query\":" ++ jsonString d ++ "}")
+      (some "application/json")
+  let outcomeOf (c : Except String Policy.Choice) : String := match c with
+    | .ok c => if c.outcome.held then "held" else if c.outcome.allowed then "allowed" else "refused"
+    | .error e => e
+  checkEq "`allow read` with `approve graphql` runs a query at once"
+    (outcomeOf (gqlH "query { viewer { login } }")) "allowed"
+  checkEq "and holds a mutation" (outcomeOf (gqlH "mutation { addStar(input: {}) { clientMutationId } }"))
+    "held"
+  checkEq "and still reads the API at once"
+    (outcomeOf (choose regH tokH "GET" "api.github.com" "/repos/a/b")) "allowed"
+  checkEq "and refuses what no line admits"
+    (outcomeOf (choose regH tokH "POST" "github.com" "/a/b.git/git-receive-pack" "" none)) "refused"
   checkEq "`read` beside `push`, which shares `discover`, loads"
     (← loadError "spec s\n  max_ttl 1h\n  account github/bot\n    allow read\n    allow push\n") none
   checkEq "and so does `read` on two lines"
@@ -155,6 +193,10 @@ def decisionTests : IO Unit := do
     (send ("--x\r\nContent-Disposition: form-data; name=\"type\"\r\n\r\nstream\r\n--x--\r\n")
       "multipart/form-data; boundary=x") none
   checkEq "whatever its subtype or case" (send form "Multipart/Mixed; boundary=x") none
+  checkEq "nor a form with a second `Content-Type`"
+    (spentOn (choose regZ tokZ "POST" "z.example" "/api/v1/messages" form
+      (some "application/x-www-form-urlencoded") [] #[("content-type", "multipart/form-data; boundary=x")]))
+    none
   checkEq "a form with a `method` field is not" (send (form ++ "&method=DELETE")
     "application/x-www-form-urlencoded") none
   checkEq "nor with one under another label" (send ("method=DELETE&" ++ form) "text/plain") none
@@ -187,6 +229,13 @@ def decisionTests : IO Unit := do
     (dav tokB "MOVE" "/cal/a/x.ics" (dest "https://dav.example.org/cal/a/%2e%2e/b/x.ics")) none
   checkEq "nor by an encoded separator"
     (dav tokB "MOVE" "/cal/a/x.ics" (dest "https://dav.example.org/cal/a/..%2Fb/x.ics")) none
+  checkEq "nor with a query" (dav tokB "MOVE" "/cal/a/x.ics" (dest "/cal/a/y.ics?x=1")) none
+  checkEq "nor with an empty segment" (dav tokB "MOVE" "/cal/a/x.ics" (dest "/cal/a//y.ics")) none
+  checkEq "nor as a network-path reference"
+    (dav tokB "MOVE" "/cal/a/x.ics" (dest "//other.example/cal/a/y.ics")) none
+  checkEq "whose host would be `cal`" (dav tokB "MOVE" "/cal/a/x.ics" (dest "//cal/a/y.ics")) none
+  checkEq "a collection's trailing `/` is read"
+    (dav tokB "MOVE" "/cal/a/x/" (dest "https://dav.example.org/cal/a/y/")) (some "caldav/c")
   checkEq "nor to another host" (dav tokB "MOVE" "/cal/a/x.ics" (dest "https://other.example/cal/a/y.ics"))
     none
   checkEq "nor with two destinations"
@@ -232,5 +281,13 @@ def decisionTests : IO Unit := do
   check "the client's own is kept beside Proxy-Authorization"
     (!stripped #[("proxy-authorization", "Bearer tok"), ("authorization", "Bearer theirs")])
   check "and beside X-Kleis-Token" (!stripped #[("x-kleis-token", "tok"), ("authorization", basic "u:p")])
+  check "but not when it carries the token too"
+    (stripped #[("proxy-authorization", "Bearer tok"), ("authorization", "Bearer tok")])
+  check "in basic authentication" (stripped #[("x-kleis-token", "tok"), ("authorization", basic "tok:")])
+  check "or under another scheme" (stripped #[("proxy-authorization", basic "x:tok"), ("authorization", "token tok")])
+  check "every such field is removed, and the client's own kept"
+    (Proxy.withoutTokenField #[("proxy-authorization", "Bearer tok"), ("authorization", "Bearer tok"),
+      ("authorization", "Bearer theirs")] == #[("proxy-authorization", "Bearer tok"),
+      ("authorization", "Bearer theirs")])
 
 end KleisTests

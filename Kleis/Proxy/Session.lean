@@ -37,40 +37,55 @@ namespace Proxy
 open LeanBiscuit
 open LeanBiscuit.Token (Biscuit)
 
+/-- The token an authentication field's value carries, in the `Bearer` or the `Basic` form. -/
+private def tokenOfAuth? (value : String) : Option String :=
+  if value.startsWith "Bearer " || value.startsWith "bearer " then
+    some (Str.trim (Str.stripPrefix (Str.stripPrefix value "Bearer ") "bearer "))
+  else if value.startsWith "Basic " || value.startsWith "basic " then do
+    let encoded := Str.trim (Str.stripPrefix (Str.stripPrefix value "Basic ") "basic ")
+    let decoded ← Base64.decode? encoded
+    let text := Bytes.toStringLossy decoded
+    -- `user:password`; the token may be either half, since a proxy URL is
+    -- written both ways in the wild.
+    match Str.splitOnce? text ":" with
+    | some (user, password) => some (if password.isEmpty then user else password)
+    | none => some text
+  else none
+
 /-- The token a client presented, from whichever header carried it. -/
 def bearerFrom? (headers : Http.Headers) : Option String :=
-  let fromAuth (value : String) : Option String :=
-    if value.startsWith "Bearer " || value.startsWith "bearer " then
-      some (Str.trim (Str.stripPrefix (Str.stripPrefix value "Bearer ") "bearer "))
-    else if value.startsWith "Basic " || value.startsWith "basic " then do
-      let encoded := Str.trim (Str.stripPrefix (Str.stripPrefix value "Basic ") "basic ")
-      let decoded ← Base64.decode? encoded
-      let text := Bytes.toStringLossy decoded
-      -- `user:password`; the token may be either half, since a proxy URL is
-      -- written both ways in the wild.
-      match Str.splitOnce? text ":" with
-      | some (user, password) => some (if password.isEmpty then user else password)
-      | none => some text
-    else none
   match Http.Headers.find? headers "proxy-authorization" with
-  | some v => fromAuth v
+  | some v => tokenOfAuth? v
   | none =>
     match Http.Headers.find? headers "x-kleis-token" with
     | some v => some (Str.trim v)
-    | none => (Http.Headers.find? headers "authorization").bind fromAuth
+    | none => (Http.Headers.find? headers "authorization").bind tokenOfAuth?
 
-/-- Did the token come from `Authorization`, the origin's own field?  `bearerFrom?` reads it
-there only when neither proxy field is present. -/
-def tokenInAuthorization (headers : Http.Headers) : Bool :=
-  (Http.Headers.find? headers "proxy-authorization").isNone
-    && (Http.Headers.find? headers "x-kleis-token").isNone
-    && (bearerFrom? headers).isSome
+/-- Does an `Authorization` value carry this token: as the token it reads to, in either half of
+`Basic`, or anywhere in its text (`token <t>`, a scheme `tokenOfAuth?` does not read)? -/
+private def carriesToken (token value : String) : Bool :=
+  let halves := match tokenOfAuth? value with
+    | some _ =>
+      if value.startsWith "Basic " || value.startsWith "basic " then
+        let encoded := Str.trim (Str.stripPrefix (Str.stripPrefix value "Basic ") "basic ")
+        match Base64.decode? encoded with
+        | some d => (Bytes.toStringLossy d).splitOn ":"
+        | none => []
+      else []
+    | none => []
+  tokenOfAuth? value == some token || halves.contains token
+    || (value.splitOn token).length > 1
 
-/-- The client's fields without the one that carried the token, when that was
-`Authorization`: forwarded on, it would be sent as the client's own credential to a host no
-manifest claims (`forwardBlind`, which keeps the client's own `Authorization`). -/
+/-- The client's fields without any `Authorization` that carries the token the client presented
+(`bearerFrom?`), whichever field it was read from: forwarded on, it would be sent as the client's
+own credential to a host no manifest claims (`forwardBlind`, which keeps the client's own
+`Authorization` otherwise). -/
 def withoutTokenField (headers : Http.Headers) : Http.Headers :=
-  if tokenInAuthorization headers then Http.Headers.remove headers "authorization" else headers
+  match bearerFrom? headers with
+  | none => headers
+  | some token =>
+    if token.isEmpty then headers
+    else headers.filter fun (k, v) => k != "authorization" || !carriesToken token v
 
 /-- Read one request head from a stream, returning it and whatever was read
 past it. -/

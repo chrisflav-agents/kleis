@@ -25,7 +25,12 @@ reject if request_service("mail"), request_lacks("operation");
 ```
 
 The second refuses a request a route matched but gave no operation, which the first has nothing
-to test on.
+to test on. A group that refuses some requests of an operation it names (`Service.Extension.Group`'s
+`refuse`) adds a third, unless another name on the line admits the operation without it:
+
+```
+reject if request_service("github"), operation("graphql"), graphql_operation($t), $t != "query";
+```
 
 `repositories` confines a service's requests to the repositories it names, and refuses its
 requests about no repository at all (`GET /user`, a search, a GraphQL query), so that the
@@ -172,19 +177,34 @@ def toDatalog (registry : Service.Registry) (line : String) : Except String Stri
   let names := ((Str.stripPrefix rest "only ").splitOn ",").map Str.trim |>.filter (!·.isEmpty)
   if names.isEmpty then throw s!"the narrowing of `{svc}` names no operation"
   let ops := Service.Manifest.operations manifest
-  let mut allowed : List String := []
+  let ext := registry.extension? svc
+  -- Each operation a name admits, with what the name refuses of it (a group's `refuse`).
+  let mut admitted : List (String × Option String) := []
   for n in names do
-    let expanded := match registry.extension? svc with
+    let expanded := match ext with
       | some e => e.expand ops n
       | none => if ops.contains n then some [n] else none
     match expanded with
-    | some os => allowed := allowed ++ os
+    | some os =>
+      let refuse := (ext.bind fun e => (e.groups.find? (·.name == n)).map (·.refuse)).getD []
+      admitted := admitted ++ os.map fun op => (op, (refuse.find? (·.1 == op)).map (·.2))
     | none => throw s!"`{n}` is neither an operation of `{svc}` nor a group it defines"
-  let list := Spec.Value.render (.list (allowed.eraseDups.map .str))
+  let allowed := (admitted.map (·.1)).eraseDups
+  let list := Spec.Value.render (.list (allowed.map .str))
+  let q := Spec.quote svc
   -- And a request a route matched without saying what operation it is: the first reject has
   -- no `operation` to test on it (`Service.Manifest.lacking`).
-  pure (s!"reject if request_service({Spec.quote svc}), operation($op), !{list}.contains($op);\n"
-    ++ s!"reject if request_service({Spec.quote svc}), request_lacks(\"operation\");")
+  let mut out := s!"reject if request_service({q}), operation($op), !{list}.contains($op);\n"
+    ++ s!"reject if request_service({q}), request_lacks(\"operation\");"
+  -- What a group refuses of an operation it names (`github: only read` admits GraphQL queries,
+  -- not mutations), unless another name on the line admits the operation without that refusal.
+  let mut emitted : List (String × String) := []
+  for (op, refuse) in admitted do
+    if let some b := refuse then
+      if admitted.all (fun (op', r') => op' != op || r' == some b) && !emitted.contains (op, b) then
+        emitted := emitted ++ [(op, b)]
+        out := out ++ s!"\nreject if request_service({q}), operation({Spec.quote op}), {b};"
+  pure out
 
 /-- Compile narrowings to checks. -/
 def compile (registry : Service.Registry) (lines : List String) :

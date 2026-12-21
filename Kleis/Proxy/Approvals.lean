@@ -87,7 +87,7 @@ def redecide (ctx : Context) (h : Approval.Held) (token : Biscuit) (now : Nat) :
   match Policy.candidates registry token manifest request.host with
   | .error r => return .error r.toString
   | .ok grants =>
-    let decoder := manifest.decoderFor (Http.Headers.find? request.headers "content-type") request
+    let decoder := manifest.decoderOfHeaders request.headers request
     let cap := min manifest.maxDecodePrefix ctx.config.maxDecodePrefix
     let decoded ← decodeWhole decoder request.bodyPrefix cap
     let revocations ← ctx.revocations.get

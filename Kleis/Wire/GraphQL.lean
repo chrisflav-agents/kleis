@@ -34,6 +34,10 @@ A document it cannot read is `opaque`, which under a configured decoder is
 `body_undecodable` and refused by the authorizer's guard.  So is a batch (a JSON
 array of requests): nothing is lost by refusing it, and reading only the first
 would let the second through unseen.
+
+A document with no operation at all (`{"query": ""}`) adds no `$operations`, and so
+nothing a refusal of mutations tests: it passes one. That is harmless, as such a
+document runs nothing — a server answers it with an error.
 -/
 
 namespace Kleis
