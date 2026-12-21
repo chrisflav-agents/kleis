@@ -166,9 +166,11 @@ def sendStored (ctx : Context) (outgoing : Model.Request) : IO Approval.Result :
     |> (framedAs · (if body.size == 0 then .empty else .length body.size)
           (body.size != 0 || outgoing.method == "POST" || outgoing.method == "PUT"))
     |> (Http.Headers.set · "connection" "close")
-  let head := Http.writeRequest {
-    method := outgoing.method, target := outgoing.originTarget, version := "HTTP/1.1"
-    headers, framing := if body.size == 0 then .empty else .length body.size }
+  let head ← match Http.writeRequest {
+      method := outgoing.method, target := outgoing.originTarget, version := "HTTP/1.1"
+      headers, framing := if body.size == 0 then .empty else .length body.size } with
+    | .ok head => pure head
+    | .error e => throw (IO.userError s!"the request to `{outgoing.host}` cannot be written: {e}")
   let origin ← Net.openOrigin ctx.clientCtx outgoing.scheme outgoing.host
     (UInt16.ofNat outgoing.port) (idleSeconds := ctx.config.idleTimeoutSeconds)
   try

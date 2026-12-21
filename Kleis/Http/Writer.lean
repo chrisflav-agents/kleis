@@ -1,4 +1,4 @@
-import Kleis.Http.Message
+import Kleis.Http.Reader
 
 /-!
 # Writing messages
@@ -18,9 +18,32 @@ open LeanBiscuit (Bytes)
 def writeHeaders (h : Headers) : Bytes :=
   Bytes.ofString (String.join (h.toList.map fun (k, v) => s!"{k}: {v}\r\n") ++ "\r\n")
 
-/-- Render a request head. -/
-def writeRequest (r : Request) : Bytes :=
-  Bytes.ofString s!"{r.method} {r.target} {r.version}\r\n" ++ writeHeaders r.headers
+/-- Whether a request target can go in a request line as it is: not empty, and no
+space, control character or DEL, any of which would end the target early or the
+line with it. -/
+def isRequestTarget (t : String) : Bool :=
+  !t.isEmpty && t.all fun c => c.toNat > 0x20 && c.toNat != 0x7f
+
+/-- The first header field kleis may not write, described: a name that is not a token
+or a value with a control character in it.  The fields kleis writes are held to the
+rule it holds the fields it reads to (`isFieldValue`), so that a value it put there
+itself — an injected secret, a token an endpoint returned — cannot end a field or
+the head early. -/
+def headersError? (h : Headers) : Option String :=
+  h.toList.findSome? fun (k, v) =>
+    if !isToken k then some "a header field name that is not a token"
+    else if !isFieldValue v then some s!"a control character in the value of `{k}`"
+    else none
+
+/-- Render a request head, or say why it cannot be written: nothing is rendered for a
+method that is not a token, a target that `isRequestTarget` refuses, or a field
+`headersError?` refuses. -/
+def writeRequest (r : Request) : Except String Bytes := do
+  if !isToken r.method then throw "a request method that is not a token"
+  if !isRequestTarget r.target then
+    throw "a space or control character in the request target"
+  if let some e := headersError? r.headers then throw e
+  return Bytes.ofString s!"{r.method} {r.target} {r.version}\r\n" ++ writeHeaders r.headers
 
 /-- Render a response head. -/
 def writeResponse (r : Response) : Bytes :=

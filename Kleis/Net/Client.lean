@@ -121,6 +121,10 @@ def fetchTarget? (url : String) (plainLoopback : Bool := false) :
   if host.isEmpty || port == 0 || port > 65535 then throw s!"`{url}` has no usable host and port"
   if host.any fun (c : Char) => c.toNat ≤ 0x20 || c.toNat ≥ 0x7f || "@\\?#".contains c then
     throw s!"`{url}` has a malformed host"
+  -- The path goes into the request line as it is: a space would end the target there,
+  -- and a CR or LF the line.
+  if !Http.isRequestTarget target then
+    throw s!"`{url}` has a space or control character in its path"
   if scheme == "http" then
     let loopback := ["localhost", "127.0.0.1", "::1"].contains host.toLower
     if !(plainLoopback && loopback) then
@@ -142,9 +146,11 @@ def fetch (clientCtx : Tls.Context) (method url : String)
       |> (Http.Headers.set · "connection" "close")
       |> (fun h => if body.size == 0 then h
                    else Http.Headers.set h "content-length" (toString body.size))
-    let head := Http.writeRequest
-      { method := method.toUpper, target, version := "HTTP/1.1", headers
-        framing := if body.size == 0 then .empty else .length body.size }
+    let head ← match Http.writeRequest
+        { method := method.toUpper, target, version := "HTTP/1.1", headers
+          framing := if body.size == 0 then .empty else .length body.size } with
+      | .ok head => pure head
+      | .error e => throw (IO.userError s!"refusing to send a request to `{host}`: {e}")
     stream.write (head ++ body)
     let response ← readResponse stream method.toUpper maxBody
     stream.close
