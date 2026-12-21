@@ -348,6 +348,8 @@ def attachCredential (ctx : Context) (manifest : Service.Manifest) (grant : Poli
       -- not send, say, a cloud key to GitHub.
       if credentialRecord.service != manifest.name then
         throw (IO.userError s!"the credential `{credentialName}` is for `{credentialRecord.service}`, not `{manifest.name}`")
+      if let some e := credentialRecord.formatRefusal? ctx.config.requireFormat then
+        throw (IO.userError e)
       let secret ← Credential.resolve ctx.credentials ctx.clientCtx credentialRecord
         grant.narrow
         authorized.owner

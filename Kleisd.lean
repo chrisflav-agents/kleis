@@ -50,9 +50,12 @@ def main (argv : List String) : IO UInt32 := do
       Proxy.log "kleisd: configuration is loadable"
       return 0
     -- A credential in an older record format works, but its configuration is not bound
-    -- to its material until it is rewritten.
+    -- to its material until it is rewritten — unless the configuration requires a newer
+    -- format, when it is not used at all.
     for r in ← Credential.list do
-      if r.secretFile.isNone && r.format < Credential.currentFormat then
+      if let some e := r.formatRefusal? config.requireFormat then
+        Proxy.log s!"kleisd: {e}; it will be refused"
+      else if r.secretFile.isNone && r.format < Credential.currentFormat then
         Proxy.log s!"kleisd: credential {r.name} is in record format {r.format}, whose \
           configuration is not authenticated; run `kleis credential migrate`"
     -- The issuers whose credentials this daemon keeps for them; see `Issuer.tokenFile`.
