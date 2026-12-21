@@ -99,6 +99,11 @@ def BindError.toString : BindError → String
   | .hostNotBound h => s!"the credential is not bound to `{h}`"
   | .noInjection => "the manifest declares no injection for this credential on this host"
 
+/-- Fields removed from every request before it reaches an origin, whatever the
+manifest says: the client's own authorization, and the field a client may carry
+its kleis token in — the token is for kleis, not for the origin. -/
+def alwaysStripped : List String := ["authorization", "proxy-authorization", "x-kleis-token"]
+
 /-- Attach a credential to an authorized request.
 
 The host check is repeated here even though the manifest was already consulted
@@ -115,8 +120,7 @@ def bind (r : AuthorizedRequest) (s : Secret) : Except BindError Model.Request :
   if !s.mayReach req.host then throw (.hostNotBound req.host)
   let applicable := m.credential.inject.filter (·.appliesTo req.host)
   if applicable.isEmpty then throw .noInjection
-  let headers := Http.Headers.removeAll req.headers
-    (m.credential.strip ++ ["authorization", "proxy-authorization"])
+  let headers := Http.Headers.removeAll req.headers (m.credential.strip ++ alwaysStripped)
   let mut out := { req with headers }
   for inj in applicable do
     let value := render inj.template s
@@ -134,7 +138,7 @@ def bind (r : AuthorizedRequest) (s : Secret) : Except BindError Model.Request :
 forwarded *without* a credential — a host the manifest claims but the
 credential is not bound to. -/
 def stripOnly (r : AuthorizedRequest) : Model.Request :=
-  let names := r.manifest.credential.strip ++ ["authorization", "proxy-authorization"]
+  let names := r.manifest.credential.strip ++ alwaysStripped
   { r.request with headers := Http.Headers.removeAll r.request.headers names }
 
 end Credential

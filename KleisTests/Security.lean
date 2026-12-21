@@ -45,7 +45,7 @@ def securityTests : IO Unit := do
   let allowedOutcome := decide manifest grant token "POST" "github.com"
     "/chrisflav/kleis.git/git-receive-pack"
     (pushBody [(String.ofList (List.replicate 40 'a'), "refs/heads/dev/x")])
-    (some "application/x-git-receive-pack-request")
+    (some "application/x-git-receive-pack-request") #[("x-kleis-token", "the-bearer-token")]
   match allowedOutcome.authorized with
   | none => check "the allowed request produced an authorization" false
   | some authorized => do
@@ -58,6 +58,8 @@ def securityTests : IO Unit := do
         (Http.Headers.find? out.headers "authorization") (some "Bearer s3cret-token")
       check "a client-supplied Authorization was removed first"
         ((Http.Headers.findAll out.headers "authorization").size == 1)
+      check "the client's kleis token does not reach the origin"
+        (!Http.Headers.contains out.headers "x-kleis-token")
 
   -- A manifest whose credential is bound to fewer hosts than it claims.
   let narrowManifest := manifestSource.replace
@@ -73,7 +75,7 @@ def securityTests : IO Unit := do
     let outcome := decide m grant token "POST" "github.com"
       "/chrisflav/kleis.git/git-receive-pack"
       (pushBody [(String.ofList (List.replicate 40 'a'), "refs/heads/dev/x")])
-      (some "application/x-git-receive-pack-request")
+      (some "application/x-git-receive-pack-request") #[("x-kleis-token", "the-bearer-token")]
     match outcome.authorized with
     | none => check "the request is still authorized" false
     | some authorized =>
@@ -86,6 +88,8 @@ def securityTests : IO Unit := do
       let stripped := Credential.stripOnly authorized
       check "the request may still be forwarded, without a credential"
         (!Http.Headers.contains stripped.headers "authorization")
+      check "and without the client's kleis token"
+        (!Http.Headers.contains stripped.headers "x-kleis-token")
 
   -- A manifest may not bind its credential to a host it does not claim: that
   -- would be a credential leaving for somewhere nothing routes.

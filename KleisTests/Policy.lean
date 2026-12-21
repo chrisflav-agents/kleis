@@ -119,12 +119,12 @@ def mkToken (grant bearer : String) (attenuations : List String := []) : Except 
 
 /-- Decide one request against the worked example. -/
 def decide (manifest : Service.Manifest) (grant : Policy.Grant) (token : Biscuit)
-    (method host path : String) (body : Bytes) (contentType : Option String) :
-    Policy.Outcome :=
+    (method host path : String) (body : Bytes) (contentType : Option String)
+    (extraHeaders : Http.Headers := #[]) : Policy.Outcome :=
   let headers : Http.Headers :=
     #[("host", host)] ++ (match contentType with
       | some c => #[("content-type", c)]
-      | none => #[])
+      | none => #[]) ++ extraHeaders
   let request : Model.Request := {
     method, scheme := "https", host, port := 443
     path := Str.pathOnly path

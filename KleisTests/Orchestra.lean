@@ -261,6 +261,25 @@ def orchestraTests : IO Unit := do
   check "a CR LF in the path is refused" (parsed "/repos/up/proj/x%0d%0aHost:%20y").toOption.isNone
   check "so is an encoded slash" (parsed "/repos/a%2Fb/proj").toOption.isNone
   check "and a dot segment" (parsed "/repos/bot/proj/../../up/secret").toOption.isNone
+  let withHost (h : String) := Model.Request.ofWire
+    { wireOf "/x" with headers := #[("host", h)] } "https" none ByteArray.empty true
+  check "a NUL in the host is refused" (withHost "evil.com\x00.github.com").toOption.isNone
+  check "so is a space in the host" (withHost "evil.com .github.com").toOption.isNone
+  check "while a plain host with a port is read" ((withHost "api.github.com:443").toOption.map (·.host) == some "api.github.com")
+  check "a NUL in a CONNECT host is refused"
+    (Proxy.connectAuthority "evil.com\x00.github.com:443").toOption.isNone
+  check "so is a space or a non-ASCII letter"
+    ((Proxy.connectAuthority "evil.com .github.com:443").toOption.isNone &&
+      (Proxy.connectAuthority "gith\u00fcb.com:443").toOption.isNone)
+  check "and an empty one" (Proxy.connectAuthority ":443").toOption.isNone
+  checkEq "while a plain CONNECT host is read with its port"
+    (Proxy.connectAuthority "API.github.com:8443").toOption (some ("api.github.com", 8443))
+  checkEq "a TLS server name names the certificate"
+    (Proxy.certificateName "github.com" (some "api.github.com")).toOption (some "api.github.com")
+  checkEq "and without one the CONNECT host does"
+    (Proxy.certificateName "github.com" none).toOption (some "github.com")
+  check "a NUL in the TLS server name is refused"
+    (Proxy.certificateName "github.com" (some "evil.com\x00.github.com")).toOption.isNone
   let sentAs (t : String) := (parsed t).toOption.map (·.originTarget)
   checkEq "the target sent upstream is the segments, re-encoded"
     (sentAs "/repos/up/proj/issues/1/labels/p%20high") (some "/repos/up/proj/issues/1/labels/p%20high")

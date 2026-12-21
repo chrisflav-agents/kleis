@@ -345,8 +345,12 @@ def set_flags(conn, mailbox, uid, body):
     select(conn, mailbox, readonly=False)
     for key, op in (("add", "+FLAGS.SILENT"), ("remove", "-FLAGS.SILENT")):
         flags = body.get(key) or []
-        if not isinstance(flags, list) or not all(isinstance(f, str) and FLAG.match(f) for f in flags):
+        if not isinstance(flags, list) or not all(isinstance(f, str) and FLAG.fullmatch(f) for f in flags):
             raise Fail(400, f"`{key}` is a list of flags such as \\Seen or $Label")
+        # Setting \Deleted removes the message on servers that expunge on their own;
+        # deleting is not something a flag change may do.
+        if key == "add" and any(f.lower() == "\\deleted" for f in flags):
+            raise Fail(400, "\\Deleted cannot be set: nothing here deletes a message")
         if flags:
             check(*conn.uid("STORE", str(uid), op, "(" + " ".join(flags) + ")"), "store")
     return {"ok": True}
@@ -373,7 +377,7 @@ def address_list(body, key):
     if not isinstance(value, list) or not all(isinstance(a, str) for a in value):
         raise Fail(400, f"`{key}` is a list of addresses")
     for a in value:
-        if not ADDRESS.match(a):
+        if not ADDRESS.fullmatch(a):
             raise Fail(400, f"`{a}` is not a bare, lower-case address")
     return value
 
@@ -420,7 +424,7 @@ ENCODED = {"gzip": "application/gzip", "bzip2": "application/x-bzip2", "xz": "ap
 def media_type(value, filename):
     if value:
         value = value.strip().lower()
-        if not MEDIA_TYPE.match(value):
+        if not MEDIA_TYPE.fullmatch(value):
             raise Fail(400, "`type` is a media type such as application/pdf")
     else:
         guessed, encoding = mimetypes.guess_type(filename)
@@ -551,7 +555,7 @@ def send(account, body, key=None):
     reply = body.get("in_reply_to")
     refs = body.get("references") or []
     for r in ([reply] if reply else []) + refs:
-        if not isinstance(r, str) or not MESSAGE_ID.match(r):
+        if not isinstance(r, str) or not MESSAGE_ID.fullmatch(r):
             raise Fail(400, f"`{r}` is not a message id such as <id@host>")
     if reply:
         msg["In-Reply-To"] = reply
@@ -671,7 +675,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def body(self):
         n = self.headers.get("Content-Length") or "0"
-        if not DIGITS.match(n):
+        if not DIGITS.fullmatch(n):
             self.close_connection = True
             raise Fail(400, "Content-Length is a number")
         n = int(n)
@@ -694,7 +698,7 @@ class Handler(BaseHTTPRequestHandler):
         kleis keeps connections to the gateway open, and an unread body would be read as the
         next request on it."""
         n = self.headers.get("Content-Length")
-        if n is None or not DIGITS.match(n):
+        if n is None or not DIGITS.fullmatch(n):
             self.close_connection = True
             raise Fail(411, "send the file with a Content-Length")
         n = int(n)

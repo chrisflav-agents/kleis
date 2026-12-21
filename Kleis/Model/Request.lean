@@ -72,6 +72,13 @@ def Request.originTarget (r : Request) : String :=
 def Request.url (r : Request) : String :=
   s!"{r.scheme}://{r.authority}{r.originTarget}"
 
+/-- Is `host` made of visible ASCII only?  A NUL or other control character
+would be cut off by the C resolver and TLS shims, so the name policy matched and
+the name connected to would differ; every host read from a client passes this
+before anything is decided on it. -/
+def hostIsVisibleAscii (host : String) : Bool :=
+  host.toList.all (fun (c : Char) => 0x21 ≤ c.toNat && c.toNat ≤ 0x7e)
+
 /-- Build a normalized request from a wire request and the authority the
 connection established.
 
@@ -104,6 +111,8 @@ def Request.ofWire (w : Http.Request) (scheme : String) (tunnel : Option (String
     | none => (authority, defaultPort)
   let host := Str.toLowerAscii (Str.trim host)
   if host.isEmpty then throw "the request has an empty host"
+  if !hostIsVisibleAscii host then
+    throw "the request has a control or non-ASCII character in its host"
   -- Segments a route would match one way and an origin read another are refused
   -- outright: `..` and `.`, which an origin may resolve against the segments a
   -- route already matched (`/repos/mine/x/../../theirs`); a `/` or `\\` hidden

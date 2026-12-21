@@ -207,12 +207,36 @@ def tunnelBlind (ctx : Context) (client : Net.Stream) (host : String) (port : Na
   try pump origin client catch _ => pure ()
   origin.close
 
+/-- The host and port a `CONNECT` target names, refused unless the host is
+non-empty visible ASCII (`Model.hostIsVisibleAscii`). -/
+def connectAuthority (target : String) : Except String (String × Nat) := do
+  let (host, port) := match Str.splitOnce? target ":" with
+    | some (h, p) => (Str.toLowerAscii h, p.toNat?.getD 443)
+    | none => (Str.toLowerAscii target, 443)
+  if host.isEmpty then throw "the CONNECT target has an empty host"
+  if !Model.hostIsVisibleAscii host then
+    throw "the CONNECT target has a control or non-ASCII character in its host"
+  pure (host, port)
+
+/-- The name to mint an interception certificate for: the ClientHello's server
+name if it sent one, else the `CONNECT` host.  A server name that is not
+visible ASCII is refused. -/
+def certificateName (host : String) (sni : Option String) : Except String String :=
+  match sni with
+  | none => pure host
+  | some name =>
+    if !name.isEmpty && Model.hostIsVisibleAscii name then pure name
+    else throw "the TLS server name has a control or non-ASCII character"
+
 /-- Handle a `CONNECT`: intercept, then serve what comes through. -/
 def handleConnect (ctx : Context) (client : Net.Stream) (wire : Http.Request)
     (token : Biscuit) (clientIp : String) (already : Bytes := ByteArray.empty) : IO Unit := do
-  let (host, port) := match Str.splitOnce? wire.target ":" with
-    | some (h, p) => (Str.toLowerAscii h, p.toNat?.getD 443)
-    | none => (Str.toLowerAscii wire.target, 443)
+  let (host, port) ← match connectAuthority wire.target with
+    | .ok a => pure a
+    | .error e => do
+      let requestId ← ctx.nextRequestId
+      refuse client 400 requestId e
+      return
   let registry ← ctx.registry.get
   match registry.forHost? host with
   | none =>
@@ -226,7 +250,9 @@ def handleConnect (ctx : Context) (client : Net.Stream) (wire : Http.Request)
   | some _ => do
     client.write (Bytes.ofString "HTTP/1.1 200 Connection established\r\n\r\n")
     let (hello, sni) ← peekSni client already
-    let name := sni.getD host
+    -- The tunnel is already established, so there is no HTTP answer left to
+    -- give: an unusable server name ends the connection, which the listener closes.
+    let .ok name := certificateName host sni | return
     let serverCtx ← ctx.ca.contextFor name
     let tls ← Net.tlsServer serverCtx client hello
     try
