@@ -55,6 +55,17 @@ def hardeningTests : IO Unit := do
   let config : Json := .obj [("token_endpoint", .str "https://oauth.example.org/token"),
                              ("client_id", .str "kleis")]
   let name := "test/format-3"
+  -- What is bound is the configuration as stored, so it must read back exactly as written:
+  -- escapes, non-ASCII text, numbers as they were spelled, nesting.
+  let awkward := "test/format-3-awkward"
+  Credential.save awkward "github" "exec" (.obj [
+      ("command", .str "/usr/bin/env"), ("note", .str "a \"b\" é\n\t\\ 😀"),
+      ("lifetime", .num "1.50e2"), ("args", .arr [.str "x", .obj [("y", .null), ("z", .bool true)]])])
+    (Credential.Secret.ofString "s")
+  match ← Credential.load? awkward with
+  | some r => check "an awkward configuration reads back and decrypts" !(← refuses r)
+  | none => check "the awkward record is there" false
+  let _ ← Credential.remove awkward
   Credential.save name "github" "oauth2" config (Credential.Secret.ofString "refresh-1")
   let some r ← Credential.load? name | check "the record is there" false; return
   checkEq "a record is written in format 3" r.format 3
