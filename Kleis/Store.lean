@@ -20,6 +20,10 @@ namespace Store
 
 open LeanBiscuit (Bytes)
 
+/-- Set the process's file mode creation mask, returning the one it replaces. -/
+@[extern "kleis_set_umask"]
+opaque setUmask (mask : UInt32) : IO UInt32
+
 /-- Restrict a path to its owner. -/
 def restrict (p : System.FilePath) (mode : String := "600") : IO Unit := do
   let _ ← IO.Process.run { cmd := "chmod", args := #[mode, p.toString] }
@@ -72,6 +76,8 @@ def writePublic (p : System.FilePath) (contents : String) : IO Unit := do
   if let some parent := p.parent then IO.FS.createDirAll parent
   let tmp := System.FilePath.mk (p.toString ++ ".tmp")
   IO.FS.writeFile tmp contents
+  -- Readable by everyone whatever the umask: the daemon runs under 077 (`kleisd`).
+  restrict tmp "644"
   IO.FS.rename tmp p
 
 /-- Read a file, or `none` if it is not there. -/

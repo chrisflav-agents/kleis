@@ -126,7 +126,7 @@ def cmdSetup (args : Args) : IO Unit := do
   let config ← loadConfig
   let _ ← Ca.loadOrCreateRoot
   let caPath := ((← Dirs.ca) / "ca.crt").toString
-  let listen := s!"{config.listenHost}:{config.listenPort}"
+  let listen := config.listenAuthority
   let token := args.optD "token" "<your-biscuit>"
   let registry ← Service.Registry.load
   let mode ← match args.opt? "mode" with
@@ -233,7 +233,7 @@ def cmdCard (args : Args) : IO Unit := do
     Token.findIssuedExactly? (Bytes.toHex id)
   IO.print (Card.render registry token records)
 
-/-- `kleis credential add|list|remove` -/
+/-- `kleis credential add|list|remove|migrate` -/
 def cmdCredential (args : Args) : IO Unit := do
   match args.at? 1 with
   | some "add" =>
@@ -257,6 +257,12 @@ def cmdCredential (args : Args) : IO Unit := do
       (h.splitOn ",").map Str.trim |>.filter (!·.isEmpty)
     Credential.save name service provider config (Credential.Secret.ofString material) hosts
     say s!"installed `{name}` for {service} via {provider}"
+  | some "migrate" =>
+    let (done, failed) ← Credential.migrate
+    for n in done do say s!"rewrote `{n}` in the current record format"
+    for (n, e) in failed do say s!"could not rewrite `{n}`: {e}"
+    if done.isEmpty && failed.isEmpty then say "every credential is in the current record format"
+    if !failed.isEmpty then die s!"{failed.length} credential(s) were left as they were"
   | some "remove" =>
     let some name := args.at? 2 | die "usage: kleis credential remove <name>"
     if ← Credential.remove name then say s!"removed `{name}`"
@@ -264,7 +270,9 @@ def cmdCredential (args : Args) : IO Unit := do
   | _ =>
     for r in ← Credential.list do
       let hosts := if r.hosts.isEmpty then "" else s!"\t{String.intercalate "," r.hosts}"
-      say s!"{r.name}\t{r.service}\t{r.provider}{hosts}"
+      let old := if r.secretFile.isNone && r.format < Credential.currentFormat
+        then s!"\t(format {r.format}: run `kleis credential migrate`)" else ""
+      say s!"{r.name}\t{r.service}\t{r.provider}{hosts}{old}"
 
 /-- `kleis token issue|attenuate|inspect|list|revoke` -/
 def cmdToken (args : Args) : IO Unit := do
@@ -525,7 +533,7 @@ usage:
   kleis credential add <name> --service <s> [--provider static|exec|oauth2|github-app]
                              [--config <json|@file>] [--secret <value|@file|->]
                              [--hosts <host>[,<host>…]]
-  kleis credential list | remove <name>
+  kleis credential list | remove <name> | migrate
 
   kleis token issue (--grant <g>[,<g>…] | --spec <s>[,<s>…]) [--bearer <b>] [--ttl 8h]
                     [--fact '<datalog fact>']…

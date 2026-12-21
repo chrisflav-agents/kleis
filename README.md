@@ -120,7 +120,7 @@ was built somewhere other than where it runs, set `upstream_ca_file` in
 kleis setup            what to configure, and where
 kleis service          list and inspect manifests
 kleis grant            list and inspect grants
-kleis credential       install, list and remove credentials
+kleis credential       install, list, remove and migrate credentials
 kleis token            issue, attenuate, inspect, list and revoke
 kleis issuer           list issuers, and mint an issuer's credential
 kleis audit            tail the log, or verify its hash chain
@@ -285,7 +285,21 @@ installed into kleis's own encrypted store:
 
 Passthrough reaches public addresses on port 443 only, unless `passthrough_ports`
 and `passthrough_internal` say otherwise; a credential goes out over https only,
-unless its manifest sets `allow_plaintext` (for a local test origin).
+unless its manifest sets `allow_plaintext` (for a local test origin).  kleisd's own
+calls — an OAuth token endpoint, a GitHub App's `api` — are https only (plain http
+to a loopback host only with `KLEIS_FETCH_PLAIN_LOOPBACK=1`, for tests).
+
+An installed credential's record binds its whole configuration — token endpoint,
+`api`, `command`, hosts — to its encrypted material, so a record edited on disk
+no longer decrypts.  Records installed by versions before this (formats 1 and 2)
+bound only the name, service, provider and hosts; they still work, kleisd names
+them at startup, and `kleis credential migrate` rewrites them in the current
+format (as does installing the credential again).  Check what `kleis credential
+list` shows for them before migrating: the configuration a record has then is
+the one that gets bound.
+
+kleisd serves at most `[limits] max_connections` client connections at once
+(1024 by default) and answers 503 to one more.
 
 A connection, the client's or the one to an origin, on which no byte has been read
 or written for `[limits] idle_timeout_seconds` (300 by default) is closed.  Without

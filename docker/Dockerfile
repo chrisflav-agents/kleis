@@ -6,7 +6,7 @@
 # ---- Build ----
 # No official Lean image: elan installs exactly the toolchain lean-toolchain pins, as `lake`
 # would locally.
-FROM debian:bookworm-slim AS build
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS build
 # `build-essential` for the `cc` that compiles the C shims under ffi/, `libssl-dev` for the
 # OpenSSL headers the TLS shim includes and the libraries the binaries link.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -14,8 +14,26 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 ENV ELAN_HOME=/root/.elan
 ENV PATH="${ELAN_HOME}/bin:${PATH}"
-RUN curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf \
-      | sh -s -- -y --no-modify-path --default-toolchain none
+# A pinned release tarball whose SHA-256 is checked here, not the elan-init.sh on master piped
+# into a shell: whatever that URL serves tomorrow is not what was reviewed today. To bump,
+# change ELAN_VERSION and both sums (the release page lists them next to each asset).
+ARG ELAN_VERSION=v4.5.0
+ARG ELAN_SHA256_X86_64=797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+ARG ELAN_SHA256_AARCH64=bcbd317af7c5b6a14c55cbaa601045f4bd2513ec36ae38cc0764bd894e270695
+RUN set -eu; \
+    arch="$(uname -m)"; \
+    case "$arch" in \
+      x86_64)  sha="$ELAN_SHA256_X86_64" ;; \
+      aarch64) sha="$ELAN_SHA256_AARCH64" ;; \
+      *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
+    esac; \
+    asset="elan-${arch}-unknown-linux-gnu.tar.gz"; \
+    mkdir /tmp/elan && cd /tmp/elan; \
+    curl -sSfL -o "$asset" "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/${asset}"; \
+    echo "${sha}  ${asset}" | sha256sum -c -; \
+    tar -xzf "$asset"; \
+    ./elan-init -y --no-modify-path --default-toolchain none; \
+    cd /; rm -rf /tmp/elan
 WORKDIR /src
 COPY lean-toolchain lakefile.lean lake-manifest.json ./
 COPY Kleis.lean Kleisd.lean Main.lean ./
@@ -27,7 +45,7 @@ COPY ffi ./ffi
 RUN lake build kleis kleisd
 
 # ---- Runtime ----
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 # `ca-certificates` is the trust store origins are verified against (kleisd refuses to start
 # with an empty one); `curl` is for the health check.  No libssl: the binaries carry their own.
 RUN apt-get update && apt-get install -y --no-install-recommends \

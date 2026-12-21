@@ -239,7 +239,9 @@ def Held.toJson (h : Held) : Json :=
         ("created", .num (toString h.created)), ("expires", .num (toString h.expires)),
         ("status", .str h.status.name), ("service", .str h.service), ("grant", .str h.grant),
         ("policy", .num (toString h.policy)), ("credential", strOpt h.credential),
-        ("token", .str h.token), ("revocation_ids", .arr (h.revocationIds.map Json.str)),
+        -- The token is kept while the request may still be sent, to decide it again as the
+        -- token then stands; once nothing more can happen to it, it is not kept at all.
+        ("token", .str (if h.status.final then "" else h.token)), ("revocation_ids", .arr (h.revocationIds.map Json.str)),
         ("bearer", .str h.bearer), ("client_ip", .str h.clientIp),
         ("request", requestToJson h.request), ("digest", .str h.digest),
         ("decided_by", strOpt h.decidedBy), ("decided_key", strOpt h.decidedKey),
@@ -310,10 +312,12 @@ structure Line where
 
 /-- Characters that would not be seen, or would change how what is around them is seen:
 controls, bidirectional overrides and isolates, zero-width and other invisible characters,
-variation selectors and tags.  The page shows each as its code point. -/
+spaces other than the ASCII one (which look like it and are not it), variation selectors
+and tags.  The page shows each as its code point. -/
 def hiddenChar (c : Char) : Bool :=
   let n := c.toNat
   n < 0x20 || (0x7f ≤ n && n ≤ 0x9f) ||
+  n == 0xa0 || n == 0x1680 || (0x2000 ≤ n && n ≤ 0x200a) || n == 0x205f || n == 0x3000 ||
   n == 0xad || n == 0x34f || n == 0x61c || n == 0x115f || n == 0x1160 ||
   (0x17b4 ≤ n && n ≤ 0x17b5) || (0x180b ≤ n && n ≤ 0x180f) ||
   (0x200b ≤ n && n ≤ 0x200f) || (0x2028 ≤ n && n ≤ 0x202e) ||
@@ -390,7 +394,8 @@ def Held.summary (h : Held) : List Line :=
   let headers := r.headers.toList.filter fun (k, v) =>
     let k := k.toLower
     !framingHeaders.contains k && !(k == "host" && v.toLower == r.authority.toLower)
-  [one "method" r.method, one "host" r.authority, one "path" r.path] ++ query ++
+  [one "method" r.method, one "scheme" r.scheme, one "host" r.authority, one "path" r.path]
+    ++ query ++
     headers.map (fun (k, v) => one s!"header {k}" v) ++ bodyLines r.bodyPrefix
 
 /-- A one-line description, for a log line or a notification. -/

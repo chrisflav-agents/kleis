@@ -368,7 +368,7 @@ def approvalPage (ctx : Context) (id : String) : String :=
 
 /-- Where the bearer polls a held request: the proxy's own address, with its token. -/
 def approvalPoll (ctx : Context) (id : String) : String :=
-  s!"http://{ctx.config.listenHost}:{ctx.config.listenPort}/.kleis/v1/approvals/{id}"
+  s!"http://{ctx.config.listenAuthority}/.kleis/v1/approvals/{id}"
 
 /-- An audit record about an approval, apart from any one request: an event on a held request
 after the one that held it. -/

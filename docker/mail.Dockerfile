@@ -5,7 +5,8 @@
 #
 # The standard library and nothing else: the gateway holds no credential, keeps no state, and
 # needs only Python and the CA bundle to verify the mail servers it is told to reach.
-FROM python:3.13-slim
+# Pinned by digest so a rebuilt tag cannot change the image under a reviewed commit.
+FROM python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
 
 COPY extensions/mail/kleis-mail-gateway.py /usr/local/lib/kleis-mail/gateway.py
 

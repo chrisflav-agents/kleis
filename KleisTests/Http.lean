@@ -185,6 +185,38 @@ def httpTests : IO Unit := do
     (match Http.readResponse (Bytes.ofString "HTTP/1.1 200 OK\ncontent-length: 0\n\n") "GET" with
      | .error _ => true | _ => false)
 
+  group "the syntax of a request head"
+  let refused (raw : String) : Bool :=
+    match Http.readRequest (Bytes.ofString raw) with | .error _ => true | _ => false
+  check "a field name with a vertical tab in it is refused"
+    (refused "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding\x0b: chunked\r\n\r\n")
+  check "a field name with a NUL in it is refused"
+    (refused "GET / HTTP/1.1\r\nHost: x\r\nX-A\x00b: 1\r\n\r\n")
+  check "a field name with a non-ASCII letter is refused"
+    (refused "GET / HTTP/1.1\r\nHost: x\r\nX-Ä: 1\r\n\r\n")
+  check "a field name with a separator in it is refused"
+    (refused "GET / HTTP/1.1\r\nHost: x\r\nX(a): 1\r\n\r\n")
+  check "a value with a NUL in it is refused"
+    (refused "GET / HTTP/1.1\r\nHost: x\r\nX-A: a\x00b\r\n\r\n")
+  check "a value with a CR in it is refused"
+    (refused "GET / HTTP/1.1\r\nHost: x\r\nX-A: a\rb\r\n\r\n")
+  check "a value with an LF in it is refused"
+    (refused "GET / HTTP/1.1\r\nHost: x\r\nX-A: a\nb\r\n\r\n")
+  check "a value with DEL in it is refused"
+    (refused "GET / HTTP/1.1\r\nHost: x\r\nX-A: a\x7fb\r\n\r\n")
+  check "a method that is not a token is refused"
+    (refused "GE(T / HTTP/1.1\r\nHost: x\r\n\r\n")
+  check "a method with a control character is refused"
+    (refused "GE\x01T / HTTP/1.1\r\nHost: x\r\n\r\n")
+  check "a response field name that is not a token is refused"
+    (match Http.readResponse (Bytes.ofString "HTTP/1.1 200 OK\r\nX\x0b: 1\r\ncontent-length: 0\r\n\r\n") "GET" with
+     | .error _ => true | _ => false)
+  check "a tab, obs-text and every tchar are still read"
+    (match Http.readRequest (Bytes.ofString
+        "PATCH / HTTP/1.1\r\nHost: x\r\nX-!#$%&'*+-.^_`|~1: a\tb ü \"q\"\r\n\r\n") with
+     | .done r _ => r.method == "PATCH" && Http.Headers.find? r.headers "x-!#$%&'*+-.^_`|~1" == some "a\tb ü \"q\""
+     | _ => false)
+
   group "what Connection may name"
   for name in ["content-length", "Content-Length", "transfer-encoding", "host"] do
     check s!"a request whose Connection names {name} is refused"
