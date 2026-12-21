@@ -534,6 +534,8 @@ def send(account, body, key=None):
     subject, text = body.get("subject", ""), body.get("text")
     if not isinstance(subject, str) or not isinstance(text, str):
         raise Fail(400, "`subject` and `text` are strings, and `text` is required")
+    if any(c in subject for c in "\r\n"):
+        raise Fail(400, "`subject` is one line: no CR or LF")
     extra = set(body) - {"to", "cc", "bcc", "subject", "text", "in_reply_to", "references",
                          "attachments"}
     if extra:
@@ -544,12 +546,17 @@ def send(account, body, key=None):
         raise Fail(400, "`attachments` is an array of ids from POST /attachments")
 
     msg = EmailMessage()
-    msg["From"] = sender
-    if to:
-        msg["To"] = ", ".join(to)
-    if cc:
-        msg["Cc"] = ", ".join(cc)
-    msg["Subject"] = subject
+    try:
+        msg["From"] = sender
+        if to:
+            msg["To"] = ", ".join(to)
+        if cc:
+            msg["Cc"] = ", ".join(cc)
+        msg["Subject"] = subject
+    except ValueError as e:
+        # A header value the email package will not write (a line break the checks above
+        # missed) is the request's fault, not the gateway's.
+        raise Fail(400, f"a header value is malformed: {e}")
     msg["Date"] = email.utils.formatdate(localtime=True)
     msg["Message-ID"] = email.utils.make_msgid(domain=sender.rpartition("@")[2] or None)
     reply = body.get("in_reply_to")

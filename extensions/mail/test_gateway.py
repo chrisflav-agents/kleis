@@ -73,6 +73,13 @@ class Validation(unittest.TestCase):
             with self.assertRaises(gateway.Fail):
                 gateway.address_list({"to": ["a@example.com" + suffix]}, "to")
 
+    def test_a_subject_with_a_line_break_is_refused(self):
+        account = {"smtp": "smtp.example.com", "from": "me@example.com"}
+        for subject in ("hi\r\nBcc: x@example.com", "hi\nthere", "hi\r"):
+            with self.assertRaises(gateway.Fail) as caught:
+                gateway.send(account, {"to": ["a@example.com"], "subject": subject, "text": "t"})
+            self.assertEqual(caught.exception.status, 400)
+
 
 if __name__ == "__main__":
     unittest.main()

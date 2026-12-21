@@ -213,11 +213,18 @@ LEAN_EXPORT lean_obj_res kleis_tls_conn_new(b_lean_obj_arg ctx_obj,
         SSL_set_accept_state(c->ssl);
     } else {
         SSL_set_connect_state(c->ssl);
-        if (host && host[0]) {
-            SSL_set_tlsext_host_name(c->ssl, host);
-            /* Without this the certificate is verified as a chain but not as
-             * belonging to the host we meant to reach. */
-            SSL_set1_host(c->ssl, host);
+        /* A client session is always for a named host: without one the certificate
+         * would be verified as a chain but not as belonging to anybody in particular. */
+        if (!host || !host[0]) {
+            SSL_free(c->ssl); free(c);
+            return io_error("a TLS client session needs the host it is for");
+        }
+        /* Without SSL_set1_host the certificate is verified as a chain but not as
+         * belonging to the host we meant to reach, so a failure to set either is a
+         * failure to open the session, not something to carry on without. */
+        if (SSL_set_tlsext_host_name(c->ssl, host) != 1 || SSL_set1_host(c->ssl, host) != 1) {
+            SSL_free(c->ssl); free(c);
+            return io_error_ssl("could not set the host the TLS session is for");
         }
     }
     return lean_io_result_mk_ok(lean_alloc_external(g_conn_class, c));
@@ -315,10 +322,14 @@ LEAN_EXPORT lean_obj_res kleis_tls_read(b_lean_obj_arg conn_obj,
     }
     free(buf);
     int err = SSL_get_error(c->ssl, n);
+    /* Nothing yet, or the peer's close_notify (kleis_tls_eof tells which). */
     if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE ||
         err == SSL_ERROR_ZERO_RETURN)
         return lean_io_result_mk_ok(mk_bytes(NULL, 0));
-    return lean_io_result_mk_ok(mk_bytes(NULL, 0));
+    /* Anything else — a record that does not authenticate, a protocol error — is an
+     * error, not the end of the stream: reported as an empty read it would look like
+     * a clean close, and a body cut short there like a complete one. */
+    return io_error_ssl("the TLS session could not decrypt");
 }
 
 /* Does the session accept a retried write from a buffer that has moved? */
