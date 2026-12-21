@@ -141,13 +141,17 @@ def isInternalV4 (b0 b1 b2 : Nat) : Bool :=
       || (b0 == 100 && 64 ≤ b1 && b1 ≤ 127)
       -- 192.0.0.0/24, IETF protocol assignments; 198.18.0.0/15, benchmarking
       || (b0 == 192 && b1 == 0 && b2 == 0) || (b0 == 198 && (b1 == 18 || b1 == 19))
+      -- 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24: documentation (TEST-NET-1 to -3)
+      || (b0 == 192 && b1 == 0 && b2 == 2) || (b0 == 198 && b1 == 51 && b2 == 100)
+      || (b0 == 203 && b1 == 0 && b2 == 113)
       || b0 ≥ 224
 
 /-- Is an address one only this host or its own network should reach — loopback,
-private, link-local, carrier-grade NAT, benchmarking, protocol assignments, unspecified,
-multicast, unique-local, or an address that carries an IPv4 address and so may lead to
-one of those: IPv4-mapped and -compatible, NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`),
-the last two internal whatever they carry, since where they lead is up to a translator?
+private, link-local, carrier-grade NAT, benchmarking, protocol assignments, documentation,
+unspecified, multicast, unique-local, or an address that carries an IPv4 address and so may
+lead to one of those: IPv4-mapped and -compatible, SIIT (`::ffff:0:a.b.c.d`), NAT64
+(`64:ff9b::/96`, `64:ff9b:1::/48`), Teredo (`2001::/32`) and 6to4 (`2002::/16`), all but the
+first two internal whatever they carry, since where they lead is up to a translator or relay?
 What a blind tunnel must not be let at by default: the daemon's own host, a cloud
 metadata service, the deployment's internal network. -/
 def isInternal : Std.Net.SocketAddress → Bool
@@ -163,9 +167,14 @@ def isInternal : Std.Net.SocketAddress → Bool
       || (first &&& 0xfe00) == 0xfc00 || (first &&& 0xffc0) == 0xfe80 || (first &&& 0xff00) == 0xff00
       -- ::ffff:a.b.c.d and ::a.b.c.d, judged as the IPv4 address they are
       || (allZeroUpTo 5 && (s[5].toNat == 0xffff || s[5].toNat == 0) && embedded)
-      -- 64:ff9b::/96, 2002::/16
+      -- ::ffff:0:a.b.c.d (SIIT, RFC 7915)
+      || (allZeroUpTo 4 && s[4].toNat == 0xffff && s[5].toNat == 0)
+      -- 64:ff9b::/96, 64:ff9b:1::/48 (RFC 8215), 2002::/16
       || (first == 0x64 && s[1].toNat == 0xff9b && (List.range 4).all (fun i => s[i + 2]!.toNat == 0))
+      || (first == 0x64 && s[1].toNat == 0xff9b && s[2].toNat == 1)
       || first == 0x2002
+      -- 2001::/32 (Teredo), 2001:db8::/32 (documentation)
+      || (first == 0x2001 && (s[1].toNat == 0 || s[1].toNat == 0xdb8))
 
 /-- Connect to a host, but only to the addresses `allow` accepts.
 

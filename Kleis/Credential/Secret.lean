@@ -1,5 +1,6 @@
 import Kleis.Policy.Authorize
 import Kleis.Util.Base64
+import Kleis.Http.Reader
 
 /-!
 # Secrets, and the one place they are spent
@@ -92,12 +93,18 @@ inductive BindError where
   | hostNotBound (host : String)
   /-- The manifest declares no injection that applies to this host. -/
   | noInjection
+  /-- The rendered value of a header injection is not a valid field value: a CR, LF or
+  other control character in the secret — an `exec` command's output with an inner
+  newline, a token an endpoint returned — that would end the field early. -/
+  | invalidValue (name : String)
   deriving Repr
 
 /-- Describe a binding failure. -/
 def BindError.toString : BindError → String
   | .hostNotBound h => s!"the credential is not bound to `{h}`"
   | .noInjection => "the manifest declares no injection for this credential on this host"
+  | .invalidValue n =>
+    s!"the credential's value for `{n}` has a control character in it, and is not sent"
 
 /-- Fields removed from every request before it reaches an origin, whatever the
 manifest says: the client's own authorization, and the field a client may carry
@@ -125,7 +132,9 @@ def bind (r : AuthorizedRequest) (s : Secret) : Except BindError Model.Request :
   for inj in applicable do
     let value := render inj.template s
     match inj.kind with
-    | .header => out := { out with headers := Http.Headers.set out.headers inj.name value }
+    | .header =>
+      if !Http.isFieldValue value then throw (.invalidValue inj.name)
+      out := { out with headers := Http.Headers.set out.headers inj.name value }
     | .basic =>
       out := { out with headers :=
         Http.Headers.set out.headers inj.name s!"Basic {Base64.encode value.toUTF8}" }

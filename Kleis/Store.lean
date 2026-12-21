@@ -71,14 +71,11 @@ def writeWithMode (p : System.FilePath) (contents : Bytes) (mode : String) : IO 
   writeAtomically p contents mode
 
 /-- Write a file atomically, without restricting it: for things that are not
-secret and that other tools may want to read, such as the CA certificate. -/
+secret and that other tools may want to read, such as the CA certificate.
+Readable by everyone whatever the umask, since the daemon runs under 077 (`kleisd`). -/
 def writePublic (p : System.FilePath) (contents : String) : IO Unit := do
   if let some parent := p.parent then IO.FS.createDirAll parent
-  let tmp := System.FilePath.mk (p.toString ++ ".tmp")
-  IO.FS.writeFile tmp contents
-  -- Readable by everyone whatever the umask: the daemon runs under 077 (`kleisd`).
-  restrict tmp "644"
-  IO.FS.rename tmp p
+  writeAtomically p contents.toUTF8 "644"
 
 /-- Read a file, or `none` if it is not there. -/
 def read? (p : System.FilePath) : IO (Option String) := do

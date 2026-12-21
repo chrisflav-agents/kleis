@@ -51,13 +51,16 @@ partial def acceptLoop (ctx : Context) (slots : Slots)
   let client ← Net.Tcp.accept server ctx.config.idleTimeoutSeconds
   let peer := client.describe
   if ← slots.take then
-    let _ ← IO.asTask (prio := .dedicated) do
+    -- The slot is given back however the task ends, a `log` that throws on a broken
+    -- standard error included: one kept would never be free again.
+    let serveOne : IO Unit := do
       try
         handleConnection ctx client peer
       catch e =>
         log s!"kleis: {peer}: {e}"
       try client.close catch _ => pure ()
-      slots.release
+    let _ ← IO.asTask (prio := .dedicated) do
+      try serveOne finally slots.release
   else
     -- Answered on a task of its own, so that a client that does not read cannot stall
     -- the accept loop; the idle timeout ends it if it never does.

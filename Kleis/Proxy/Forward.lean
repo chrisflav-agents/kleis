@@ -160,6 +160,8 @@ private def relayResponse (ctx : Context) (origin client : Net.Stream) (method :
   let headers := if closeClient || !delimited then Http.Headers.set headers "connection" "close"
     else headers
   let (body, excess) := splitAtFraming response.framing received
+  if let some e := Http.headersError? headers then
+    throw (IO.userError s!"the response cannot be written: {e}")
   started.set true
   client.write (Http.writeResponse { response with headers })
   client.write body
@@ -239,9 +241,11 @@ private def sendUpstream (ctx : Context) (job : Job) (outgoing : Model.Request)
     |> (Http.Headers.set · "host" outgoing.authority)
     |> (framedAs · job.wire.framing (Http.Headers.contains job.wire.headers "content-length"))
     |> (fun h => if pooling then h else Http.Headers.set h "connection" "close")
-  let head := Http.writeRequest {
-    method := outgoing.method, target := outgoing.originTarget
-    version := "HTTP/1.1", headers, framing := job.wire.framing }
+  let head ← match Http.writeRequest {
+      method := outgoing.method, target := outgoing.originTarget
+      version := "HTTP/1.1", headers, framing := job.wire.framing } with
+    | .ok head => pure head
+    | .error e => throw (IO.userError s!"the request to `{outgoing.host}` cannot be written: {e}")
   let openFresh : IO Net.Stream :=
     Net.openOrigin ctx.clientCtx outgoing.scheme outgoing.host (UInt16.ofNat outgoing.port) allow
       ctx.config.idleTimeoutSeconds
@@ -344,6 +348,8 @@ def attachCredential (ctx : Context) (manifest : Service.Manifest) (grant : Poli
       -- not send, say, a cloud key to GitHub.
       if credentialRecord.service != manifest.name then
         throw (IO.userError s!"the credential `{credentialName}` is for `{credentialRecord.service}`, not `{manifest.name}`")
+      if let some e := credentialRecord.formatRefusal? ctx.config.requireFormat then
+        throw (IO.userError e)
       let secret ← Credential.resolve ctx.credentials ctx.clientCtx credentialRecord
         grant.narrow
         authorized.owner

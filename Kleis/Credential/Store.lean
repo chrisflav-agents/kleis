@@ -77,6 +77,15 @@ checked separately (`Manifest.mayCredentialReach`); this is the account's, on to
 def Record.reaches (r : Record) (host : String) : Bool :=
   r.hosts.isEmpty || r.hosts.contains (host.toLower)
 
+/-- Why a record may not be used when the configuration requires `required` as the oldest
+record format (`Config.requireFormat`), or `none` if it may.  A declared credential has no
+format: nothing of it is sealed. -/
+def Record.formatRefusal? (r : Record) (required : Nat) : Option String :=
+  if r.secretFile.isNone && r.format < required then
+    some s!"the credential `{r.name}` is in record format {r.format}, and \
+      `credentials.require_format` is {required}: run `kleis credential migrate`"
+  else none
+
 /-- Render a record as JSON. -/
 def Record.toJson (r : Record) : Json :=
   .obj ([("name", .str r.name), ("service", .str r.service), ("provider", .str r.provider),

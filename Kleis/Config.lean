@@ -197,6 +197,12 @@ structure Config where
   extensionHosts : List (String × List String) := []
   /-- Requests held for approval. -/
   approvals : ApprovalConfig := {}
+  /-- The oldest installed credential record format the daemon uses, from
+  `[credentials] require_format`; 0, the default, uses every format it can read.  Set to 3
+  once `kleis credential migrate` has run, a record in an older format is refused rather
+  than spent — a copy of one restored from a backup included, whose configuration its
+  ciphertext does not bind and could have been changed. -/
+  requireFormat : Nat := 0
   deriving Repr, Inhabited
 
 /-- The address listened on, as it is written in a URL: an IPv6 address in brackets. -/
@@ -315,6 +321,14 @@ def Config.ofToml (source : String) : Except String Config := do
           `https://inbox.example.org` (no path, no user, no fragment)" }
   if approvals.ttl == 0 then throw "`approvals.ttl` must be positive"
   if approvals.maxPending == 0 then throw "`approvals.max_pending` must be positive"
+  let maxConnections := (limits.int? "max_connections").getD 1024
+  let requireFormat := ((j.field? "credentials").getD (.obj [])).int? "require_format"
+  -- 3 is the current record format (`Credential.currentFormat`).
+  if let some f := requireFormat then
+    if f < 1 || f > 3 then
+      throw s!"`credentials.require_format` is {f}: the record formats are 1, 2 and 3"
+  if maxConnections < 1 then
+    throw "`limits.max_connections` must be at least 1: with none, every connection is refused"
   pure {
     approvals
     listenHost := host, listenPort := UInt16.ofNat port, mode
@@ -325,7 +339,8 @@ def Config.ofToml (source : String) : Except String Config := do
     maxRequestsPerConnection := ((limits.int? "max_requests_per_connection").getD 100).toNat
     upstreamIdleSeconds := ((limits.int? "upstream_idle_seconds").getD 30).toNat
     idleTimeoutSeconds := ((limits.int? "idle_timeout_seconds").getD 300).toNat
-    maxConnections := ((limits.int? "max_connections").getD 1024).toNat
+    maxConnections := maxConnections.toNat
+    requireFormat := (requireFormat.getD 0).toNat
     audit := (j.bool? "audit").getD true
     passthrough := (j.arr? "passthrough").filterMap Json.asString?
     passthroughPorts := match (j.arr? "passthrough_ports").filterMap Json.asInt? with
