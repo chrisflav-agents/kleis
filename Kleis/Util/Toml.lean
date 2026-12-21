@@ -364,10 +364,24 @@ private def ensureIn (root : Json) (path : List String) : Except String Json :=
       | none => setIn root parent k (.obj [])
     | _ => throw "expected a table"
 
-/-- Read a whole document. -/
+/-- Which table a `[table]` header at `path` names, as a string that tells two apart: the
+keys, and for each array of tables passed through the element it is in — so that the same
+header under two elements of a `[[array]]` names two tables, not one named twice. -/
+private def tableId (root : Json) (path : List String) : String :=
+  let (_, parts) := path.foldl (init := (some root, ([] : List String))) fun (cur, acc) step =>
+    let next := cur.bind fun j => match j with
+      | .obj fs => (fs.find? fun (k', _) => k' == step).map (·.2)
+      | _ => none
+    match next with
+    | some (.arr elems) => (elems.getLast?, acc ++ [Json.render (.str step), toString elems.length])
+    | other => (other, acc ++ [Json.render (.str step)])
+  ".".intercalate parts
+
+/-- Read a whole document.  A `[table]` header for a table one already defined is an error,
+as a key set twice is: the two halves would otherwise be merged silently. -/
 def parse (source : String) : Except String Json :=
   let src := source.toList.toArray
-  let rec go (p : P) (root : Json) (path : List String) (fuel : Nat) :
+  let rec go (p : P) (root : Json) (path : List String) (defined : List String) (fuel : Nat) :
       Except String Json := do
     match fuel with
     | 0 => throw "document too long"
@@ -382,13 +396,16 @@ def parse (source : String) : Except String Json :=
             if peek? p != some ']' || peek? p 1 != some ']' then
               throw s!"expected `]]` at offset {p.pos}"
             let root ← pushIn root ks.dropLast (ks.getLastD "")
-            go (adv p 2) root ks fuel
+            go (adv p 2) root ks defined fuel
           else do
             let (ks, p) ← keyPath (adv p)
             let p := skipInline p
             if peek? p != some ']' then throw s!"expected `]` at offset {p.pos}"
             let root ← ensureIn root ks
-            go (adv p) root ks fuel
+            let id := tableId root ks
+            if defined.contains id then
+              throw s!"the table `{".".intercalate ks}` is defined twice"
+            go (adv p) root ks (id :: defined) fuel
         | _ => do
           let (ks, p) ← keyPath p
           let p := skipInline p
@@ -397,8 +414,8 @@ def parse (source : String) : Except String Json :=
             | _ => throw s!"expected `=` at offset {p.pos}"
           let (v, p) ← value p (src.size + 1)
           let root ← setIn root (path ++ ks.dropLast) (ks.getLastD "") v
-          go p root path fuel
-  go ⟨src, 0⟩ (.obj []) [] (src.size + 1)
+          go p root path defined fuel
+  go ⟨src, 0⟩ (.obj []) [] [] (src.size + 1)
 
 end Toml
 end Kleis

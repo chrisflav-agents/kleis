@@ -60,6 +60,13 @@ def securityTests : IO Unit := do
         ((Http.Headers.findAll out.headers "authorization").size == 1)
       check "the client's kleis token does not reach the origin"
         (!Http.Headers.contains out.headers "x-kleis-token")
+    -- An `exec` command's output with an inner newline, or a token an endpoint returned
+    -- with one, would end the field early and start another.
+    for (what, s) in [("a CR LF", "tok\r\nx-injected: 1"), ("a bare LF", "tok\nx"),
+                      ("a NUL", "tok\x00")] do
+      match Credential.bind authorized (Credential.Secret.ofString s) with
+      | .ok _ => check s!"a secret with {what} in it is not injected" false
+      | .error e => check s!"a secret with {what} in it is not injected" true e.toString
 
   -- A manifest whose credential is bound to fewer hosts than it claims.
   let narrowManifest := manifestSource.replace

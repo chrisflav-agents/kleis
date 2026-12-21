@@ -108,6 +108,25 @@ def hardeningTests : IO Unit := do
       let plain ← try pure (some (← Credential.unlock r)) catch _ => pure none
       check s!"and still decrypts" ((plain.map (Bytes.toStringLossy ·.reveal)) == some secret)
     | none => check s!"the format {f} record is there" false
+  group "a configuration may refuse older credential records"
+  let required (src : String) : Option Nat := (Config.ofToml src).toOption.map (·.requireFormat)
+  checkEq "by default every format is used" (required "") (some 0)
+  checkEq "`require_format = 3` is read" (required "[credentials]\nrequire_format = 3\n") (some 3)
+  checkEq "a format there is not is a configuration error"
+    (required "[credentials]\nrequire_format = 4\n") none
+  checkEq "so is zero" (required "[credentials]\nrequire_format = 0\n") none
+  for (n, f) in [(v1, 1), (v2, 2)] do
+    match ← Credential.load? n with
+    | some r =>
+      check s!"a format {f} record is refused under 3" (r.formatRefusal? 3).isSome
+      check s!"but not by default" (r.formatRefusal? 0).isNone
+    | none => check s!"the format {f} record is there" false
+  check "a format 3 record is not refused"
+    ({ r with name := "x" }.formatRefusal? 3).isNone
+  check "nor a declared credential, which has no format"
+    ({ r with format := 1, secretFile := some "/run/secret" }.formatRefusal? 3).isNone
+
+  group "older credential records are migrated"
   let (done, _) ← Credential.migrate
   check "migrate rewrites both" (done.contains v1 && done.contains v2)
   for (n, secret) in [(v1, "refresh-v1"), (v2, "refresh-v2")] do
@@ -141,6 +160,31 @@ def hardeningTests : IO Unit := do
   checkEq "a port out of range is refused" (target "https://example.org:70000/") none
   checkEq "a port that is not a number is refused" (target "https://example.org:44x/") none
   checkEq "credentials in the authority are refused" (target "https://a@example.org/") none
+  checkEq "a space in the path is refused" (target "https://example.org/a b") none
+  checkEq "and a CR or LF"
+    (target "https://example.org/a\r\nx-injected: 1") none
+  checkEq "and a tab" (target "https://example.org/a\tb") none
+
+  group "what kleis writes is held to what it reads"
+  let req : Http.Request := { method := "GET", target := "/", version := "HTTP/1.1",
+                              headers := #[("host", "example.org")], framing := .empty }
+  let writes (r : Http.Request) : Bool := (Http.writeRequest r).toOption.isSome
+  check "a plain request is written" (writes req)
+  check "a tab or obs-text in a value is too"
+    (writes { req with headers := #[("x-a", "a\tb é")] })
+  for (what, v) in [("a CR LF", "a\r\nx-injected: 1"), ("a bare LF", "a\nb"),
+                    ("a NUL", "a\x00"), ("a DEL", "a\x7f")] do
+    check s!"a value with {what} is not"
+      (!writes { req with headers := #[("authorization", s!"Bearer {v}")] })
+  check "nor a field name that is not a token" (!writes { req with headers := #[("a b", "c")] })
+  check "nor a target with a space" (!writes { req with target := "/a b" })
+  check "or a line break" (!writes { req with target := "/a\r\nGET /b" })
+  check "nor an empty one" (!writes { req with target := "" })
+  check "nor a method that is not a token" (!writes { req with method := "GET /x" })
+  check "the check names the field"
+    (match Http.headersError? #[("x-secret", "a\nb")] with
+     | some e => (e.splitOn "x-secret").length > 1
+     | none => false)
 
   group "an exec credential's standard error stays out of errors"
   let secretPath := (← Dirs.data) / "test-exec-material"
@@ -176,6 +220,13 @@ def hardeningTests : IO Unit := do
   check "and in an inline table" (dup "t = { a = 1, a = 2 }\n")
   check "a key in two tables is fine" (!dup "[a]\nk = 1\n[b]\nk = 2\n")
   check "so is one in each element of an array of tables" (!dup "[[r]]\nk = 1\n[[r]]\nk = 2\n")
+  check "a table header repeated is refused" (dup "[a]\nk = 1\n[b]\n[a]\nj = 2\n")
+  check "even an empty one" (dup "[a]\n[a]\n")
+  check "and a nested one" (dup "[a.b]\nk = 1\n[a.b]\nj = 2\n")
+  check "a table after one of its subtables is fine" (!dup "[a.b]\nk = 1\n[a]\nj = 2\n")
+  check "as is the same subtable in each element of an array of tables"
+    (!dup "[[r]]\n[r.s]\nk = 1\n[[r]]\n[r.s]\nk = 2\n")
+  check "but not twice in one element" (dup "[[r]]\n[r.s]\nk = 1\n[r.s]\nk = 2\n")
   checkEq "dotted keys in an inline table share their table"
     ((Toml.parse "t = { a.b = 1, a.c = 2 }\n").toOption.map Json.render)
     (some "{\"t\": {\"a\": {\"b\": 1, \"c\": 2}}}")
@@ -197,10 +248,14 @@ def hardeningTests : IO Unit := do
   group "addresses a blind tunnel is kept from"
   for a in ["192.0.0.8", "198.18.0.1", "198.19.255.254", "64:ff9b::a00:1", "64:ff9b::808:808",
             "2002:7f00:1::1", "::127.0.0.1", "::ffff:10.0.0.1", "127.0.0.1", "169.254.169.254",
-            "fd00::1", "::1"] do
+            "fd00::1", "::1",
+            "::ffff:0:a00:1", "::ffff:0:808:808", "64:ff9b:1::1", "64:ff9b:1:ffff::1",
+            "2001::1", "2001:0:4136:e378:8000:63bf:3fff:fdd2", "2001:db8::1",
+            "192.0.2.1", "198.51.100.7", "203.0.113.255"] do
     check s!"{a} is internal" ((addr a).map Net.Tcp.isInternal == some true)
-  for a in ["8.8.8.8", "192.0.1.1", "198.20.0.1", "198.17.0.1", "2001:db8::1",
-            "2606:4700::1111", "::ffff:8.8.8.8"] do
+  for a in ["8.8.8.8", "192.0.1.1", "198.20.0.1", "198.17.0.1", "2001:4860::8888",
+            "2606:4700::1111", "::ffff:8.8.8.8", "64:ff9b:2::1", "192.0.3.1", "198.51.101.1",
+            "203.0.114.1", "2001:1::1"] do
     check s!"{a} is not" ((addr a).map Net.Tcp.isInternal == some false)
 
   group "the connection cap"
@@ -212,6 +267,25 @@ def hardeningTests : IO Unit := do
   check "a third is not" (!c)
   slots.release
   check "until one ends" (← slots.take)
+  let cap (src : String) := (Config.ofToml src).toOption.map (·.maxConnections)
+  checkEq "the cap is read" (cap "[limits]\nmax_connections = 7\n") (some 7)
+  checkEq "a cap of none is a configuration error" (cap "[limits]\nmax_connections = 0\n") none
+  checkEq "as is a negative one" (cap "[limits]\nmax_connections = -1\n") none
+
+  group "a public file is written without following what is in the way"
+  let dir := (← Dirs.data) / "test-write-public"
+  if ← dir.pathExists then IO.FS.removeDirAll dir
+  IO.FS.createDirAll dir
+  let victim := dir / "victim"
+  IO.FS.writeFile victim "untouched"
+  -- What the old fixed temporary name would have written through.
+  let _ ← IO.Process.run { cmd := "ln", args := #["-s", victim.toString, (dir / "ca.crt.tmp").toString] }
+  Store.writePublic (dir / "ca.crt") "certificate"
+  checkEq "the file is written" (← IO.FS.readFile (dir / "ca.crt")) "certificate"
+  checkEq "a symlink at the old temporary name is not followed" (← IO.FS.readFile victim) "untouched"
+  let mode ← IO.Process.run { cmd := "stat", args := #["-c", "%a", (dir / "ca.crt").toString] }
+  checkEq "and it is readable by everyone" mode.trim "644"
+  IO.FS.removeDirAll dir
 
   group "the approval page shows what cannot be seen"
   for c in [' ', ' ', ' ', ' ', ' ', ' ', '　'] do
