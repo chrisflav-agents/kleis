@@ -21,3 +21,6 @@ jobs:
 
       - name: Integration test
         run: ./scripts/integration.sh
+
+      - name: Mail gateway tests
+        run: python3 -m unittest discover -s extensions/mail -p 'test_*.py'

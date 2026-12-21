@@ -347,6 +347,10 @@ def set_flags(conn, mailbox, uid, body):
         flags = body.get(key) or []
         if not isinstance(flags, list) or not all(isinstance(f, str) and FLAG.match(f) for f in flags):
             raise Fail(400, f"`{key}` is a list of flags such as \\Seen or $Label")
+        # Setting \Deleted removes the message on servers that expunge on their own;
+        # deleting is not something a flag change may do.
+        if key == "add" and any(f.lower() == "\\deleted" for f in flags):
+            raise Fail(400, "\\Deleted cannot be set: nothing here deletes a message")
         if flags:
             check(*conn.uid("STORE", str(uid), op, "(" + " ".join(flags) + ")"), "store")
     return {"ok": True}
