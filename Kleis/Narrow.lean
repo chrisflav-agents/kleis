@@ -17,11 +17,15 @@ services: mail, caldav, github
 refused (`reject if request_service($s), !["mail", "caldav"].contains($s);`). Passthrough hosts
 belong to no service and are not affected.
 
-`only` is compiled into one `reject if` per service:
+`only` is compiled into two `reject if`s per service:
 
 ```
 reject if request_service("mail"), operation($op), !["list_mailboxes", …, "set_flags"].contains($op);
+reject if request_service("mail"), request_lacks("operation");
 ```
+
+The second refuses a request a route matched but gave no operation, which the first has nothing
+to test on.
 
 `repositories` confines a service's requests to the repositories it names, and refuses its
 requests about no repository at all (`GET /user`, a search, a GraphQL query), so that the
@@ -177,7 +181,10 @@ def toDatalog (registry : Service.Registry) (line : String) : Except String Stri
     | some os => allowed := allowed ++ os
     | none => throw s!"`{n}` is neither an operation of `{svc}` nor a group it defines"
   let list := Spec.Value.render (.list (allowed.eraseDups.map .str))
-  pure s!"reject if request_service({Spec.quote svc}), operation($op), !{list}.contains($op);"
+  -- And a request a route matched without saying what operation it is: the first reject has
+  -- no `operation` to test on it (`Service.Manifest.lacking`).
+  pure (s!"reject if request_service({Spec.quote svc}), operation($op), !{list}.contains($op);\n"
+    ++ s!"reject if request_service({Spec.quote svc}), request_lacks(\"operation\");")
 
 /-- Compile narrowings to checks. -/
 def compile (registry : Service.Registry) (lines : List String) :

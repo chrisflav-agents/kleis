@@ -47,10 +47,20 @@ media   = ["*"]
 decoder = "multipart"
 match   = "POST * /api/v1/user_uploads"
 
+# Every other write is read as a form, and only as one: a multipart body is refused rather than
+# read as a form, which it is not, and which the server would read otherwise. Zulip's API takes
+# these endpoints' parameters urlencoded. A `method` field is refused too: the server may run a
+# `POST` carrying one as the method it names, which is not what a route here matched.
 [[decoder]]
-media   = ["*"]
-decoder = "form"
+media   = ["multipart/*"]
+decoder = "refuse"
 match   = "POST|PUT|PATCH|DELETE * /api/v1/{rest*}"
+
+[[decoder]]
+media       = ["*"]
+decoder     = "form"
+match       = "POST|PUT|PATCH|DELETE * /api/v1/{rest*}"
+refuse_keys = ["method"]
 
 # ---------------------------------------------------------------- reading
 

@@ -79,6 +79,13 @@ before anything is decided on it. -/
 def hostIsVisibleAscii (host : String) : Bool :=
   host.toList.all (fun (c : Char) => 0x21 ≤ c.toNat && c.toNat ≤ 0x7e)
 
+/-- Header fields that ask an origin to act as if the request had another method.  Many
+frameworks honour one or another of them on a `POST`, so a request routed and decided by its
+method would be run as a different one: they are removed from every request, whatever service
+it is for. -/
+def methodOverrideHeaders : List String :=
+  ["x-http-method-override", "x-http-method", "x-method-override"]
+
 /-- Build a normalized request from a wire request and the authority the
 connection established.
 
@@ -133,8 +140,9 @@ def Request.ofWire (w : Http.Request) (scheme : String) (tunnel : Option (String
     query := Str.parseQuery target
     -- Without what the client's `Connection` named: those were for this hop, and
     -- stripping them here, before a credential or kleis's own framing is added,
-    -- means nothing added later can be named away.
-    headers := Http.stripConnectionNamed w.headers
+    -- means nothing added later can be named away.  Without any method override either:
+    -- the method decided on is the method the origin runs.
+    headers := Http.Headers.removeAll (Http.stripConnectionNamed w.headers) methodOverrideHeaders
     bodyPrefix
     bodyComplete
     bodySize := match w.framing with | .length n => some n | _ => none

@@ -53,6 +53,11 @@ structure Field where
   multi : Bool
   /-- How a card says it: "to the stream", "every recipient's address". -/
   phrase : String
+  /-- Another field naming a second place the same request touches — WebDAV's `destination`
+  beside `path` — whose fact the manifest says the absence of (`Manifest.lacks`).  A spec line
+  bounding this field and not that one admits only requests without it (`Spec.compileAccount`),
+  so that a bound on the one is not stepped around through the other. -/
+  paired : Option String := none
   deriving Repr, Inhabited
 
 /-- A named set of operations a spec may allow at once. -/
@@ -63,6 +68,10 @@ structure Group where
   operations : List String
   /-- How a card says it. -/
   phrase : String
+  /-- What the group does not admit of an operation it names, as a datalog rule body per
+  operation: `graphql = 'graphql_operation($t), $t != "query"'` keeps a read-only group to
+  GraphQL queries.  A spec naming the group refuses those requests (`Spec.compileAccount`). -/
+  refuse : List (String × String) := []
   deriving Repr, Inhabited
 
 /-- A file a sandbox needs, written relative to its home. -/
@@ -162,7 +171,13 @@ def Extension.ofToml (source manifestSource : String) (dir : System.FilePath) :
   let groups ← (tableEntries j "groups").mapM fun (name, g) => do
     let ops := strings g "operations"
     if ops.isEmpty then throw s!"the group `{name}` lists no `operations`"
-    pure ({ name, operations := ops, phrase := (g.str? "phrase").getD name } : Group)
+    let refuse ← (tableEntries g "refuse").mapM fun (o, body) => do
+      let some b := body.asString?
+        | throw s!"the group `{name}` refuses `{o}` with a datalog rule body, as a string"
+      if !ops.contains o then
+        throw s!"the group `{name}` refuses requests of `{o}`, which it does not name"
+      pure (o, b)
+    pure ({ name, operations := ops, phrase := (g.str? "phrase").getD name, refuse } : Group)
   let operations := (tableEntries j "operations").filterMap fun (name, v) =>
     v.asString?.map (name, ·)
   let fields ← (tableEntries j "fields").mapM fun (name, f) => do
@@ -174,7 +189,7 @@ def Extension.ofToml (source manifestSource : String) (dir : System.FilePath) :
       | "multi" => pure true
       | other => throw s!"the field `{name}` has values `{other}`; it is single or multi"
     pure ({ name, fact := (f.str? "fact").getD name, type, multi
-            phrase := (f.str? "phrase").getD name } : Field)
+            phrase := (f.str? "phrase").getD name, paired := f.str? "paired" } : Field)
   let factPhrases := (tableEntries j "facts").filterMap fun (name, v) => v.asString?.map (name, ·)
   let setup := (j.field? "setup").getD (.obj [])
   let env := (tableEntries setup "env").filterMap fun (k, v) => v.asString?.map (k, ·)
@@ -256,6 +271,11 @@ def Extension.check (e : Extension) (m : Manifest) : Except String Unit := do
   for f in e.fields do
     if !m.vocabulary.contains f.fact then
       throw s!"the field `{f.name}` of `{e.service}` reads `{f.fact}`, which its manifest never emits"
+    if let some p := f.paired then
+      let some pf := e.field? p
+        | throw s!"the field `{f.name}` of `{e.service}` is paired with `{p}`, which is not a field"
+      if pf.multi || !m.lacks.contains pf.fact then
+        throw s!"the field `{f.name}` of `{e.service}` is paired with `{p}`, whose absence its manifest does not assert (`lacks`)"
 
 end Service
 end Kleis

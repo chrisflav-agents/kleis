@@ -36,7 +36,8 @@ the notification goes to; a tap is what decides, and a tap needs a registered ke
 3. The stored request is decided again, from scratch, as the token stands now: a token revoked
    or expired since, or a grant changed since to refuse it, and it is not sent.  The decision
    must be `approve` (or `allow`), and `PendingRequest.release` checks that the request it is
-   about has the digest the tap signed.
+   about has the digest the tap signed; either way it must be by the grant, and spend the
+   credential, the record shows (`AuthorizedRequest.agrees`).
 4. The credential is attached, the request sent once on a fresh connection, and the answer kept,
    up to `approvals.max_result`, for the bearer to poll.
 
@@ -210,11 +211,14 @@ def execute (ctx : Context) (h : Approval.Held) (confirmed : Approval.Confirmed)
     -- The decision must still be to hold the request (or, if the grant has since been changed
     -- to allow it outright, to allow it); and a held decision is released only on a tap over
     -- the very bytes it is about.
+    -- Either way, under the grant and on the credential the approver was shown.
     let authorized ← match choice.outcome.pending, choice.outcome.authorized with
-      | some p, _ => match p.release confirmed with
+      | some p, _ => match p.release confirmed h.grant h.credential with
         | .ok a => pure a
         | .error e => return ← failWith e
-      | none, some a => pure a
+      | none, some a => match a.agrees h.grant h.credential with
+        | .ok () => pure a
+        | .error e => return ← failWith e
       | none, none => return ← failWith s!"decided again, it is refused: {choice.reason}"
     let (outgoing, spent) ← try attachCredential ctx manifest choice.grant h.request authorized
       catch e => return ← failWith s!"the credential could not be obtained: {e}"

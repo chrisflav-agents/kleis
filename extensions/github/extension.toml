@@ -9,8 +9,19 @@ display = "GitHub"
 client  = "git and gh, against the real URLs; gh has a placeholder token, kleis supplies the real one"
 hosts   = "fixed"
 
+#
+# Owner and repository names: GitHub reads them without regard to case, and datalog compares
+# strings exactly, so `repository($o, $r), task_fork($o, $r)` in a hand-written grant does not hold
+# of `/Owner/Repo` when the fact says `owner/repo`. That refuses rather than admits, but a grant
+# that refuses a name (`reject if repository("o", "r")`) must match it in every case:
+# `$o.matches("^[oO]$")`, as `kleis` writes for a `repositories` narrowing (`Kleis.Narrow.anyCase`).
+#
+# `read` is read-only: through it, a GraphQL document runs only if every operation in it is a
+# query (`refuse`). A spec that names `graphql` itself admits mutations too, and may not name it
+# beside `read`.
+
 [groups]
-read   = { operations = ["discover", "fetch", "read", "download", "api_read", "graphql"], phrase = "clone, fetch and read repositories and the API" }
+read   = { operations = ["discover", "fetch", "read", "download", "api_read", "graphql"], phrase = "clone, fetch and read repositories and the API, and run GraphQL queries (not mutations)", refuse = { graphql = 'graphql_operation($t), $t != "query"' } }
 push   = { operations = ["discover", "push"], phrase = "push" }
 pulls  = { operations = ["open_pr", "edit_pr", "review_pr", "review_comment", "comment"], phrase = "open, edit, review and comment on pull requests" }
 labels = { operations = ["add_labels", "set_labels", "remove_label", "create_label"], phrase = "manage labels" }
@@ -21,7 +32,7 @@ fetch             = "fetch"
 read              = "read repository contents"
 download          = "download archives and releases"
 api_read          = "read the REST API"
-graphql           = "run GraphQL queries"
+graphql           = "run GraphQL queries and mutations"
 push              = "push"
 open_pr           = "open pull requests"
 edit_pr           = "edit pull requests"

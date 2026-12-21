@@ -59,6 +59,19 @@ def bearerFrom? (headers : Http.Headers) : Option String :=
     | some v => some (Str.trim v)
     | none => (Http.Headers.find? headers "authorization").bind fromAuth
 
+/-- Did the token come from `Authorization`, the origin's own field?  `bearerFrom?` reads it
+there only when neither proxy field is present. -/
+def tokenInAuthorization (headers : Http.Headers) : Bool :=
+  (Http.Headers.find? headers "proxy-authorization").isNone
+    && (Http.Headers.find? headers "x-kleis-token").isNone
+    && (bearerFrom? headers).isSome
+
+/-- The client's fields without the one that carried the token, when that was
+`Authorization`: forwarded on, it would be sent as the client's own credential to a host no
+manifest claims (`forwardBlind`, which keeps the client's own `Authorization`). -/
+def withoutTokenField (headers : Http.Headers) : Http.Headers :=
+  if tokenInAuthorization headers then Http.Headers.remove headers "authorization" else headers
+
 /-- Read one request head from a stream, returning it and whatever was read
 past it. -/
 def readHead (s : Net.Stream) (limits : Http.Limits) (already : Bytes)
@@ -331,6 +344,9 @@ def handleConnection (ctx : Context) (client : Net.Stream) (clientIp : String) :
       match Token.parse text ctx.rootPublic with
       | .error e => refuse client 407 requestId s!"the token was not accepted: {e}"
       | .ok token =>
+        -- The token is not the origin's, whichever field brought it.
+        let wire := if isAdminTarget wire.target then wire
+          else { wire with headers := withoutTokenField wire.headers }
         if isAdminTarget wire.target then
           handleAdmin ctx client wire rest token clientIp
         else if wire.method == "CONNECT" then

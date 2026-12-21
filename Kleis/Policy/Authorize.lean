@@ -159,17 +159,33 @@ def PendingRequest.manifest (p : PendingRequest) : Service.Manifest := p.authori
 /-- The credential the grant chose. -/
 def PendingRequest.credential (p : PendingRequest) : Option String := p.authorized.credential
 
+/-- Is this the authorization a person approved: by the grant, and spending the credential,
+that the held record shows?  A request decided again when it is sent may come out allowed by
+another grant, or on another credential — the token's grants or their credential routing
+changed in between — and what was approved was the one shown, not whichever is chosen now. -/
+def AuthorizedRequest.agrees (a : AuthorizedRequest) (grant : String)
+    (credential : Option String) : Except String Unit :=
+  if a.grant.name != grant then
+    .error s!"decided again, it is the grant `{a.grant.name}`'s, not `{grant}`'s that was approved"
+  else if a.credential != credential then
+    .error s!"decided again, it would spend {a.credential.getD "no credential"}, not {credential.getD "no credential"} as approved"
+  else .ok ()
+
 /-- Release a held request on a verified approval of exactly its bytes.
 
 The approval must say `approve`, and the digest the tap signed must be the digest of the
 request this decision is about — which is the request that will be sent.  A tap over another
-request, or over these bytes as they were before something changed them, releases nothing. -/
-def PendingRequest.release (p : PendingRequest) (c : Approval.Confirmed) :
-    Except String AuthorizedRequest :=
+request, or over these bytes as they were before something changed them, releases nothing;
+nor does one decided again under another grant or credential than the record that was approved
+shows (`AuthorizedRequest.agrees`). -/
+def PendingRequest.release (p : PendingRequest) (c : Approval.Confirmed) (grant : String)
+    (credential : Option String) : Except String AuthorizedRequest :=
   if c.action != .approve then .error "the tap was a denial, not an approval"
   else if c.digest != Approval.digest p.authorized.request then
     .error "the tap approved other bytes than the request held"
-  else .ok p.authorized
+  else do
+    p.authorized.agrees grant credential
+    pure p.authorized
 
 /-- Everything a decision produced, for the audit log and for the client. -/
 structure Outcome where
@@ -243,9 +259,18 @@ def assemble (i : Input) : AuthorizerBuilder :=
                     body := [Service.unroutedFact.predicate],
                     expressions := [], scopes := [] }],
       kind := .reject }
+  -- A request one of whose captures could be read more than one way — a parameter given
+  -- twice — is refused whatever the grant: a grant's conditions would be over one reading of
+  -- it, and the origin may act on another.
+  let unreadableGuard : Builder.Check :=
+    { queries := [{ head := ⟨"query", []⟩,
+                    body := [⟨"request_unreadable", [.variable "source"]⟩],
+                    expressions := [], scopes := [] }],
+      kind := .reject }
   { facts
     rules := i.manifest.rules ++ i.grant.rules
-    checks := truncationGuard :: decodabilityGuard :: unroutedGuard :: i.grant.checks
+    checks := truncationGuard :: decodabilityGuard :: unroutedGuard :: unreadableGuard
+      :: i.grant.checks
     scopes := []
     policies := i.grant.policies ++
       [{ queries := [{ head := ⟨"query", []⟩, body := [], expressions := [],

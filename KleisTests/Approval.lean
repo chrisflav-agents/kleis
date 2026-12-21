@@ -633,10 +633,25 @@ spec plain
   | .ok c, .ok (conf, _) =>
     match c.outcome.pending with
     | some p =>
-      check "a tap over other bytes releases nothing" (!(p.release conf).isOk)
+      check "a tap over other bytes releases nothing"
+        (!(p.release conf p.grant.name p.credential).isOk)
       let overP ← key.assert (Approval.challenge "id-p" .approve (Approval.digest p.request)) origin "localhost"
       match Approval.confirm rp approvers "id-p" .approve (Approval.digest p.request) (assertionOf overP) with
-      | .ok (cp, _) => check "a tap over the held bytes releases them" (p.release cp).isOk
+      | .ok (cp, _) =>
+        check "a tap over the held bytes releases them" (p.release cp p.grant.name p.credential).isOk
+        check "but not under another grant than the record shows"
+          (!(p.release cp "another-grant" p.credential).isOk)
+        check "nor on another credential than the record shows"
+          (!(p.release cp p.grant.name (some "github/another")).isOk)
+        check "nor on none, where the record shows one"
+          (p.credential.isNone || !(p.release cp p.grant.name none).isOk)
+        match p.release cp p.grant.name p.credential with
+        | .ok a =>
+          check "an authorization agrees with the record it came from"
+            (a.agrees p.grant.name p.credential).isOk
+          check "and not with a record of another grant" (!(a.agrees "another-grant" p.credential).isOk)
+          check "nor with one of another credential" (!(a.agrees p.grant.name (some "x/y")).isOk)
+        | .error _ => pure ()
       | .error e => check "a tap over the held bytes verifies" false e
     | none => check "a pending request" false
   | _, _ => pure ()

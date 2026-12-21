@@ -284,7 +284,8 @@ private def sendUpstream (ctx : Context) (job : Job) (outgoing : Model.Request)
 /-- Forward a request for a host no manifest claims, which the configuration's
 `passthrough` lets through: no policy, no credential, nothing stripped but the
 proxy's own header.  The client's own `Authorization` is left alone — it is a
-credential for that host which the client already holds, not one of ours.
+credential for that host which the client already holds, not one of ours; one that carried the
+kleis token was removed where the token was read (`Proxy.withoutTokenField`).
 
 The token is still checked for revocation and expiry, so that revoking a job's
 token ends everything it can do through this proxy, passthrough included. -/

@@ -43,6 +43,14 @@ account caldav/secretary@cloud.example.org
   allow write, delete where path starts_with "remote.php/dav/calendars/secretary/" and path ends_with ".ics"
 ```
 
+A copy or a move (`manage`) writes a second path, its `Destination`, which a spec bounds as
+`destination`. A line bounding `path` and not `destination` admits no copy or move, so that the
+bound on the one is not stepped around through the other:
+
+```
+  allow manage where path starts_with "remote.php/dav/calendars/secretary/" and destination starts_with "remote.php/dav/calendars/secretary/"
+```
+
 Calendars shared with that user appear under its home (`…/calendars/secretary/<name>_shared_by_<owner>/`),
 and the server records every change as that user's.
 

@@ -14,11 +14,22 @@ write  = "create and change events"
 delete = "delete events"
 manage = "create, rename, move and re-permission calendars themselves"
 
+# A line bounding `path` bounds `destination` too: one that does not admits no copy or move,
+# whose `destination` it would leave unbounded. `allow manage where path starts_with "a/" and
+# destination starts_with "a/"` admits a move within `a/`, and not a `MKCALENDAR` (no
+# destination).
 [fields.path]
 fact   = "path"
 type   = "string"
 values = "single"
 phrase = "the path"
+paired = "destination"
+
+[fields.destination]
+fact   = "destination"
+type   = "string"
+values = "single"
+phrase = "the destination a copy or move writes to"
 
 # vdirsyncer keeps a local copy of every calendar under ~/calendars/<server>/ and pushes changes
 # back; khal reads and edits that copy. One vdirsyncer configuration per server, and the first one

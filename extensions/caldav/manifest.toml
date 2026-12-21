@@ -18,6 +18,11 @@
 name  = "caldav"
 modes = ["connect"]
 
+# A request that copies or moves names a second path, its `Destination`: kleis says of every
+# request without one `request_lacks("destination")`, so that a spec bounding `path` alone admits
+# no copy or move (extension.toml, `paired`).
+lacks = ["destination"]
+
 [credential]
 provider = "static"
 strip    = ["cookie"]
@@ -50,5 +55,13 @@ emit  = ['operation("delete")', 'path($path)']
 # Creating, renaming, moving or re-permissioning a calendar, rather than its contents. Separate
 # so that a grant that writes events does not thereby manage calendars.
 [[route]]
-match = "MKCALENDAR|MKCOL|PROPPATCH|MOVE|COPY|ACL|LOCK|UNLOCK * /{path*}"
+match = "MKCALENDAR|MKCOL|PROPPATCH|ACL|LOCK|UNLOCK * /{path*}"
 emit  = ['operation("manage")', 'path($path)']
+
+# A copy or a move writes a second path, the `Destination` header's: `destination` is its path,
+# read like `path` (no leading slash). One that names another host, or that has a dot segment or
+# an encoded separator, is not read, and the request is refused; so is one given twice.
+[[route]]
+match   = "MOVE|COPY * /{path*}"
+capture = { destination = "header_path:destination" }
+emit    = ['operation("manage")', 'path($path)', 'destination($destination)']

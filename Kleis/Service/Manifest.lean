@@ -92,7 +92,12 @@ origin parses it as JSON regardless.
 
 `decoder = "refuse"` is the other side of that: below a binding of the media type
 a manifest means to read, `media = ["*"]` bound to it refuses every body labelled
-otherwise, for an origin that reads another label differently. -/
+otherwise, for an origin that reads another label differently.  A media type may be written
+`type/*`, which covers every subtype of `type`: `multipart/*`.
+
+`refuse_keys` names top-level keys a body read by the binding may not have: a body that has one
+is undecodable, and refused.  For a key an origin gives a meaning beyond its parameters, such as
+a form field `method` that it runs the request as. -/
 structure DecoderBinding where
   /-- The media types this covers. -/
   media : List String
@@ -100,6 +105,8 @@ structure DecoderBinding where
   decoder : String
   /-- The requests it is limited to, if it is. -/
   when : Option Facts.Pattern := none
+  /-- Top-level keys that make a decoded body undecodable. -/
+  refuseKeys : List String := []
   deriving Repr, Inhabited
 
 /-- A service. -/
@@ -130,6 +137,10 @@ structure Manifest where
   preference: `repository` for `repository(owner, repo)`, read as `owner/repo`.
   A grant routes credentials by these (`Policy.Grant.routes`). -/
   resourceNames : List String := ["repository"]
+  /-- Further predicates whose absence kleis asserts, as `request_lacks(name)` (`lacking`): a
+  fact only some requests carry, such as WebDAV's `destination`, which a spec's condition on
+  another field must not let pass unbounded (`Service.Field.paired`). -/
+  lacks : List String := []
   /-- The SHA-256 of the source, hex, recorded in the audit log so a decision
   can be replayed against the manifest that made it. -/
   version : String
@@ -205,7 +216,8 @@ private def decoderOf (j : Json) : Except String DecoderBinding := do
   let when ← match j.str? "match" with
     | some m => some <$> Facts.Pattern.parse m
     | none => pure none
-  pure { media := (strings j "media").map (fun m => Str.toLowerAscii (Str.trim m)), decoder, when }
+  pure { media := (strings j "media").map (fun m => Str.toLowerAscii (Str.trim m)), decoder, when
+         refuseKeys := strings j "refuse_keys" }
 
 /-- Read the manifest's datalog: facts and rules only. -/
 private def datalogOf (source : String) : Except String (List Builder.Fact × List Builder.Rule) :=
@@ -284,6 +296,7 @@ def Manifest.ofToml (source : String) (dynamicHosts : Option (List String) := no
     resourceNames := match (j.arr? "resources").filterMap Json.asString? with
       | [] => ["repository"]
       | ns => ns
+    lacks := strings j "lacks"
     version := Bytes.toHex (Sha256.hash (Bytes.ofString source))
   }
 
@@ -305,14 +318,18 @@ def Manifest.decoderFor (m : Manifest) (contentType : Option String)
   let bare := (contentType.getD "").splitOn ";" |>.headD "" |> Str.trim |> Str.toLowerAscii
   -- A binding limited to some requests applies only when the request is known
   -- and matches; without the request, only the unconditional ones are candidates.
+  let covers (media : String) : Bool :=
+    media == bare || media == "*"
+      || (media.endsWith "/*" && bare.startsWith (Str.stripSuffix media "*"))
   let applies (b : DecoderBinding) : Bool :=
-    (b.media.contains bare || b.media.contains "*") && match b.when, request with
+    b.media.any covers && match b.when, request with
       | none, _ => true
       | some p, some r => (p.match? r).isSome
       | some _, none => false
-  let named := (m.decoders.find? applies).map (·.decoder)
-  let name := named.orElse fun _ =>
+  let binding := m.decoders.find? applies
+  let name := (binding.map (·.decoder)).orElse fun _ =>
     (Wire.byMedia? bare).map (·.name) |>.orElse fun _ => m.defaultDecoder
+  let refuseKeys := (binding.map (·.refuseKeys)).getD []
   match name with
   | none => .opaque
   | some n =>
@@ -321,7 +338,7 @@ def Manifest.decoderFor (m : Manifest) (contentType : Option String)
       | [] => .opaque
       | cmd :: args => .exec cmd args
     else match Wire.byName? n with
-      | some d => .pure d
+      | some d => .pure (if refuseKeys.isEmpty then d else d.refusingKeys refuseKeys)
       | none => .opaque
 
 /-- The facts and rules a manifest contributes to an authorizer, given a
@@ -329,10 +346,14 @@ request and its decoded body. -/
 def Manifest.contribute (m : Manifest) (r : Model.Request) (body : Option LeanBiscuit.Datalog.Value) :
     List Builder.Fact :=
   let routed := m.routes.filterMap fun rt => rt.apply r body
+  -- A capture a matching route cannot read unambiguously — a query parameter given twice — is
+  -- said, and refused by the authorizer's guard rather than decided on one reading of it.
+  let unreadable := (m.routes.filterMap (·.unreadable? r)).eraseDups.map fun src =>
+    (⟨⟨"request_unreadable", [.str src]⟩⟩ : Builder.Fact)
   -- A request no route matches is still about this service, and says so: without an
   -- `operation` fact a narrowing over operations (`reject if …, operation($op), …`)
   -- would have nothing to reject, and the request would pass it.
-  m.facts ++ (if routed.isEmpty then [unroutedFact] else routed.flatten)
+  m.facts ++ unreadable ++ (if routed.isEmpty then [unroutedFact] else routed.flatten)
 
 /-- The resources a set of facts says a request is about: each fact under one of
 the manifest's `resources` predicates, its string terms joined with `/`, in the
@@ -353,9 +374,12 @@ Datalog cannot ask whether a fact is absent, so a narrowing to some repositories
 reject a request about another repository but not one about none at all — `GET /user`,
 a search, a GraphQL query. kleis computes the absence instead, and asserts it; a
 `reject if request_lacks("repository")` then fires on exactly those requests. A fact
-anyone else adds cannot take it away, and `request_` is reserved to the proxy. -/
+anyone else adds cannot take it away, and `request_` is reserved to the proxy.
+
+The same is asserted for `operation`, so that a narrowing to some operations refuses a request
+a route matched without saying what operation it is, and for the manifest's `lacks`. -/
 def Manifest.lacking (m : Manifest) (facts : List Builder.Fact) : List Builder.Fact :=
-  m.resourceNames.eraseDups.filterMap fun n =>
+  (m.resourceNames ++ ["operation"] ++ m.lacks).eraseDups.filterMap fun n =>
     if facts.any (·.predicate.name == n) then none
     else some ⟨⟨"request_lacks", [.str n]⟩⟩
 

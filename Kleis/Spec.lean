@@ -65,6 +65,16 @@ sends mail within the domain at once and holds everything else for a yes.  (That
 `all` condition's operations on another line, which an `approve` line is allowed to share: it
 compiles to an approval, never to a reject.)
 
+A group may refuse some requests of an operation it names: GitHub's `read` admits a GraphQL
+document only if every operation in it is a query. That is a `reject if` too, and so every line
+of the block admitting the operation must name the same group; a line naming the operation
+itself beside it is a load error.
+
+A field may be paired with another that names a second place the same request touches —
+CalDAV's `path` with `destination`, the target of a copy or a move. A line bounding the one and
+not the other admits only requests without the other (`request_lacks`), so that a bound on
+`path` is not stepped around through `destination`.
+
 `all` is compiled as a `reject if` (biscuit has no negation in rule bodies, and a check over one
 fact per value cannot say "every"). A reject applies to the whole grant, not one line, so an
 `all` condition may only stand on a line whose operations no other line of the block names.
@@ -429,14 +439,30 @@ def compileAccount (spec : String) (a : Account) (record : Credential.Record)
     | _ => none
   -- Expand every line's operations, refusing unknown names.
   let mut expanded : Array (Allow × List String) := #[]
+  -- Each operation a line admits, with what the name admitting it refuses of it (a group's
+  -- `refuse`), the name and the line.
+  let mut admitted : Array (String × Option String × String × Nat) := #[]
   for al in allows do
     let mut ops : List String := []
     for o in al.ops do
       match ext.expand manifestOps o with
-      | some os => ops := ops ++ os
+      | some os =>
+        ops := ops ++ os
+        let refuse := ((ext.groups.find? (·.name == o)).map (·.refuse)).getD []
+        for op in os do
+          admitted := admitted.push (op, (refuse.find? (·.1 == op)).map (·.2), o, al.line)
       | none => throw (here al.line
           s!"`{o}` is neither an operation of `{ext.service}` nor a group it defines")
     expanded := expanded.push (al, ops.eraseDups)
+  -- What a group refuses of an operation is a reject, and so applies to the whole account: every
+  -- line admitting the operation must refuse the same, or one would be narrowed by another.
+  let mut refusals : Array (String × String) := #[]
+  for (op, refuse, name, line) in admitted do
+    if let some b := refuse then
+      for (op', refuse', name', line') in admitted do
+        if op' == op && refuse' != some b then
+          throw (here line' s!"`{name'}` admits `{op}` without what `{name}` refuses of it (line {line}: {b}), and a refusal applies to the whole account; name the same group on both lines, or write the rules in `datalog`")
+      if !refusals.contains (op, b) then refusals := refusals.push (op, b)
   let mut rejects : Array String := #[]
   -- The bodies of `all` conditions of `allow` lines that an `approve` line shares operations
   -- with: what fails one is held rather than refused.
@@ -465,6 +491,14 @@ def compileAccount (spec : String) (a : Account) (record : Credential.Record)
       | true, none => throw (here al.line s!"`{c.field}` has several values; say `{c.field} all …` or `{c.field} any …`")
       | false, none | true, some .any =>
         body := body.push s!"{f.fact}({var}), {c.test.render var}"
+        -- A field paired with another (`path` with `destination`) that the line does not bound
+        -- too: the line admits only requests without the other, rather than leave it unbounded.
+        if let some p := f.paired then
+          if !al.conds.any (·.field == p) then
+            let some pf := ext.field? p
+              | throw (here al.line s!"`{c.field}` is paired with `{p}`, which is not a field of `{ext.service}`")
+            let lacks := s!"request_lacks({quote pf.fact})"
+            if !body.contains lacks then body := body.push lacks
       | true, some .all =>
         -- At least one value here; that every value passes is the reject's.
         body := body.push s!"{f.fact}({var})"
@@ -499,6 +533,8 @@ def compileAccount (spec : String) (a : Account) (record : Credential.Record)
   else
     lines := lines.push "check if allowed($x);"
   lines := lines ++ rejects
+  for (op, b) in refusals do
+    lines := lines.push s!"reject if operation({quote op}), {b};"
   for r in a.rules do
     if let .datalog src _ := r then lines := lines.push src
   if anyApprove then
