@@ -52,6 +52,19 @@ private def headLines (block : Bytes) : Except String (List String) :=
     throw "obsolete line folding in the header block"
   else .ok lines
 
+/-- An RFC 9110 `tchar`: what a token — a method, a field name — is made of. -/
+def isTchar (c : Char) : Bool :=
+  c.isAlphanum && c.toNat < 0x80 || "!#$%&'*+-.^_`|~".contains c
+
+/-- An RFC 9110 `token`: one or more `tchar`. -/
+def isToken (s : String) : Bool := !s.isEmpty && s.all isTchar
+
+/-- Whether a field value is free of control characters, horizontal tab aside. A value
+carrying one — a NUL, a stray CR or LF, DEL — is one that parsers downstream may split,
+truncate or read differently from this one, so it is refused rather than passed on. -/
+def isFieldValue (s : String) : Bool :=
+  s.all fun c => c == '\t' || (c.toNat ≥ 0x20 && c.toNat != 0x7f)
+
 /-- Parse one `name: value` field. -/
 private def parseField (line : String) : Except String (String × String) := do
   match Str.splitOnce? line ":" with
@@ -64,6 +77,10 @@ private def parseField (line : String) : Except String (String × String) := do
     if rawName.any fun c => c == ' ' || c == '\t' then
       throw s!"whitespace in header field name: `{rawName}`"
     if rawName.isEmpty then throw "empty header field name"
+    if !isToken rawName then
+      throw "a header field name that is not a token"
+    if !isFieldValue value then
+      throw s!"a control character in the value of `{Str.toLowerAscii rawName}`"
     .ok (Str.toLowerAscii rawName, Str.trim value)
 
 /-- Reject the framing ambiguities that make smuggling possible. -/
@@ -117,6 +134,14 @@ private def strayLineBreak? (buf : Bytes) (from_ stop : Nat) : Option String := 
 `searched` bytes held none. -/
 def resumeHeadSearch (searched : Nat) : Nat := searched - min searched 3
 
+/-- What is wrong with a request line's method and target, if anything: a method must be a
+token, and a target has no whitespace or control characters in it. -/
+def requestLineError? (method target : String) : Option String :=
+  if !isToken method then some "the request method is not a token"
+  else if !target.all (fun c => c.toNat > 0x20 && c.toNat != 0x7f) then
+    some "a control character in the request target"
+  else none
+
 /-- Parse a request head, once it has ended: nothing is parsed before. -/
 def readRequest (buf : Bytes) (limits : Limits := {}) (searchFrom : Nat := 0) :
     Parsed Request :=
@@ -138,6 +163,9 @@ def readRequest (buf : Bytes) (limits : Limits := {}) (searchFrom : Nat := 0) :
       | method :: target :: rest =>
         let version := rest.headD "HTTP/1.1"
         if method.isEmpty || target.isEmpty then .error "malformed request line" else
+        match requestLineError? method target with
+        | some e => .error e
+        | none =>
         match fieldLines.mapM parseField with
         | .error e => .error e
         | .ok fields =>
