@@ -104,6 +104,11 @@ def Request.ofWire (w : Http.Request) (scheme : String) (tunnel : Option (String
     | none => (authority, defaultPort)
   let host := Str.toLowerAscii (Str.trim host)
   if host.isEmpty then throw "the request has an empty host"
+  -- A host is visible ASCII only.  A NUL or other control character would be
+  -- cut off by the C resolver and TLS shims, so the name policy matched and the
+  -- name connected to would differ.
+  if host.toList.any (fun (c : Char) => c.toNat < 0x21 || c.toNat > 0x7e) then
+    throw "the request has a control or non-ASCII character in its host"
   -- Segments a route would match one way and an origin read another are refused
   -- outright: `..` and `.`, which an origin may resolve against the segments a
   -- route already matched (`/repos/mine/x/../../theirs`); a `/` or `\\` hidden
