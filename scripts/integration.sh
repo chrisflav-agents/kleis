@@ -723,7 +723,8 @@ echo
 echo "== connections that end badly leave no descriptors behind"
 # Each way a connection can end other than cleanly, many times over: the client resetting
 # it or going silent, a TLS handshake failing on either side, an origin that resets,
-# closes early, stalls or is not there, a refusal, a request held for approval.  The
+# closes early, stalls or is not there, a refusal, a request held for approval, a client
+# that asks for a large answer and stops reading without leaving.  The
 # daemon's open descriptors must come back to where they were after each kind; a client
 # that reset its connection used to leave its socket open for good.
 BAD_PORT="$(free_port)"
@@ -738,6 +739,7 @@ passthrough_internal = true
 
 [limits]
 idle_timeout_seconds = 5
+close_grace_seconds = 2
 max_connections = 100
 EOF2
 kill "$KLEISD_PID" 2>/dev/null; wait "$KLEISD_PID" 2>/dev/null
@@ -751,7 +753,7 @@ if [ -d "/proc/$KLEISD_PID/fd" ]; then
   python3 "$ROOT/scripts/descriptors.py" --pid "$KLEISD_PID" --proxy-port "$TLS_KLEIS_PORT" \
     --tls-port "$TLS_PORT" --plain-port "$ORIGIN_PORT" --bad-port "$BAD_PORT" \
     --bad-tls-port "$BAD_TLS_PORT" --origin-cert "$WORK/origin.crt" --origin-key "$WORK/origin.key" \
-    --ca "$CA" --token "$PASS_TOKEN" --held-token "$HELD_TOKEN" --idle 5 > "$WORK/descriptors.out" 2>&1
+    --ca "$CA" --token "$PASS_TOKEN" --held-token "$HELD_TOKEN" --idle 5 --grace 2 > "$WORK/descriptors.out" 2>&1
   STATUS=$?
   cat "$WORK/descriptors.out"
   [ "$STATUS" = "0" ]; check $? "every kind of failed connection gives its descriptors back"

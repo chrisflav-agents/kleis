@@ -163,17 +163,25 @@ private def leafFor (issuerSecret issuerName : Bytes) (issuerPem : String) (name
   let keyPem ← IO.ofExcept (X509.privateKeyPem secret)
   return { keyPem, certPem := X509.certificatePem der ++ issuerPem }
 
+/-- What the client tries to send after the handshake, whatever became of it. -/
+private def secretRequest : Bytes := Bytes.ofString "Authorization: Bearer secret"
+
 /-- What became of a client session that met a server presenting a given chain. -/
 private structure Meeting where
   /-- How the client's handshake ended. -/
   progress : Net.Tls.Progress
   /-- Why, if it failed. -/
   error : String
-  /-- Whether plaintext the client tried to write afterwards reached the server. -/
-  leaked : Bool
+  /-- How the client's write afterwards ended: how much it took, or why it refused. -/
+  wrote : Except String UInt32
+  /-- The application bytes the server read after it, all it had to read. -/
+  received : Bytes
+  /-- Why the server's read failed, if it did: a failure is not a read of nothing. -/
+  readError : Option String
 
 /-- A client session for `host` trusting `clientCtx`, against a server presenting `pair`, run
-face to face over the sessions' memory BIOs; then the client tries to send a request anyway. -/
+face to face over the sessions' memory BIOs; then the client tries to send a request anyway,
+and whatever it put on the wire goes to the server. -/
 private def meet (clientCtx : Net.Tls.Context) (host : String) (pair : Ca.Pair) : IO Meeting := do
   let server ← Net.Tls.mkSession (← Net.Tls.mkServerContext pair.certPem pair.keyPem) true ""
   let client ← Net.Tls.mkSession clientCtx false host
@@ -187,13 +195,22 @@ private def meet (clientCtx : Net.Tls.Context) (host : String) (pair : Ca.Pair) 
     if toClient.size > 0 then Net.Tls.feed client toClient
     if progress != .wantMore then break
   let error ← Net.Tls.lastError client
-  let leaked ← try
-      let _ ← Net.Tls.writeRaw client (Bytes.ofString "Authorization: Bearer secret")
-      Net.Tls.feed server (← Net.Tls.pull client)
-      let _ ← Net.Tls.handshake server
-      pure ((← Net.Tls.readRaw server 4096).size != 0)
-    catch _ => pure false
-  return { progress, error, leaked }
+  let wrote ← try Except.ok <$> Net.Tls.writeRaw client secretRequest
+    catch e => pure (.error (toString e))
+  -- Delivered whether or not the write failed: what the client would send is what is checked.
+  let toServer ← Net.Tls.pull client
+  if toServer.size > 0 then
+    try Net.Tls.feed server toServer catch _ => pure ()
+  let _ ← try Net.Tls.handshake server catch _ => pure .failed
+  let mut received := ByteArray.empty
+  let mut readError := none
+  for _ in [0:4] do
+    match ← (try Except.ok <$> Net.Tls.readRaw server 4096 catch e => pure (.error (toString e))) with
+    | .ok b =>
+      if b.size == 0 then break
+      received := received ++ b
+    | .error e => readError := some e; break
+  return { progress, error, wrote, received, readError }
 
 def tlsRefusalTests : IO Unit := do
   group "the TLS client refuses a server it cannot verify (FFI)"
@@ -207,13 +224,18 @@ def tlsRefusalTests : IO Unit := do
   let refused (what : String) (m : Meeting) (reason : String) : IO Unit := do
     check s!"{what}: the handshake fails" (m.progress == .failed) (repr m.progress |>.pretty)
     check s!"{what}: saying why" ((m.error.splitOn reason).length > 1) m.error
-    check s!"{what}: and nothing written afterwards reaches the server" (!m.leaked)
+    check s!"{what}: the client's write afterwards fails" (m.wrote matches .error _)
+      (match m.wrote with | .ok n => s!"it took {n} bytes" | .error _ => "")
+    check s!"{what}: and the server receives no application bytes" (m.received.size == 0)
+      s!"{m.received.size} bytes"
 
   -- The case every refusal below is measured against: a correct chain is accepted.
   let good ← meet clientCtx "api.example.test" (← valid ["api.example.test"])
   check "a certificate for the host from the trusted CA is accepted" (good.progress == .done)
     good.error
-  check "and what the client writes then reaches the server" good.leaked
+  check "and what the client writes then reaches the server"
+    (good.wrote matches .ok _ && good.received == secretRequest && good.readError.isNone)
+    s!"{good.received.size} bytes, {good.readError}"
   let byIp ← meet clientCtx "127.0.0.1" (← valid ["127.0.0.1"])
   check "an IP address is checked against the certificate's IP addresses" (byIp.progress == .done)
     byIp.error

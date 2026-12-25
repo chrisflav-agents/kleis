@@ -4,8 +4,9 @@
 Drives a running daemon through each way a connection can end other than cleanly -- the
 client resetting it, closing mid-request or going silent, a TLS handshake that fails on
 either side, an origin that resets, closes early, stalls or cannot be reached, a refusal,
-a request held for approval -- many times over, and checks after each kind that the
-daemon's open descriptors (/proc/PID/fd) are back where they were before.
+a request held for approval, a client that asks for a large answer and stops reading --
+many times over, and checks after each kind that the daemon's open descriptors
+(/proc/PID/fd) are back where they were before.
 
 It runs its own misbehaving origin, plain and over TLS, on the ports it is given: the
 request path says what it does (`/echo?misbehave=reset`, `close`, `stall`).
@@ -28,6 +29,8 @@ ap.add_argument("--token", required=True)
 ap.add_argument("--held-token", required=True)
 ap.add_argument("--rounds", type=int, default=30)
 ap.add_argument("--idle", type=float, default=5, help="the daemon's idle timeout, seconds")
+ap.add_argument("--grace", type=float, default=5,
+                help="the daemon's close grace (limits.close_grace_seconds), seconds")
 ap.add_argument("--slack", type=int, default=4,
                 help="descriptors a kind may leave open: idle origin connections kept for reuse")
 args = ap.parse_args()
@@ -293,5 +296,75 @@ failed += leaked
 print(f"  {'FAIL' if leaked else 'ok  '} silent clients are reaped: {after} open", flush=True)
 for s in silent:
     s.close()
+
+# Clients that ask for more than the sockets buffer and then neither read nor leave: the
+# daemon's write to them stalls, and a close that waited for it to drain would keep the
+# descriptors, the client's and the origin's, for as long as the client stays.
+BIG = 64 * 1024 * 1024
+
+
+def small_conn():
+    """A connection to the proxy whose receive buffer is as small as the kernel allows."""
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    s.connect(("127.0.0.1", args.proxy_port))
+    s.settimeout(15)
+    return s
+
+
+def stops_reading_intercepted():
+    s = small_conn()
+    s.sendall(f"CONNECT 127.0.0.1:{args.tls_port} HTTP/1.1\r\nHost: 127.0.0.1:{args.tls_port}\r\n"
+              f"{auth(args.token)}\r\n\r\n".encode())
+    head = b""
+    while b"\r\n\r\n" not in head:
+        c = s.recv(1)
+        if not c:
+            break
+        head += c
+    t = ssl.create_default_context(cafile=args.ca).wrap_socket(s, server_hostname="127.0.0.1")
+    t.sendall(get(f"/echo?size={BIG}"))
+    t.recv(10)
+    return t
+
+
+def stops_reading_passthrough():
+    s = small_conn()
+    s.sendall(f"CONNECT localhost:{args.plain_port} HTTP/1.1\r\nHost: localhost:{args.plain_port}\r\n"
+              f"{auth(args.token)}\r\n\r\n".encode())
+    s.sendall(get(f"/echo?size={BIG}", "localhost"))
+    s.recv(10)
+    return s
+
+
+def stops_reading_forwarded():
+    s = small_conn()
+    s.sendall(f"GET http://localhost:{args.plain_port}/echo?size={BIG} HTTP/1.1\r\n"
+              f"Host: localhost:{args.plain_port}\r\n{auth(args.token)}\r\n\r\n".encode())
+    s.recv(10)
+    return s
+
+
+for fn in (stops_reading_intercepted, stops_reading_passthrough, stops_reading_forwarded):
+    start = max(baseline, settle(baseline, 10))
+    held, errors = [], 0
+    for _ in range(10):
+        try:
+            held.append(fn())
+        except Exception:
+            errors += 1
+    # The idle timeout ends each of them, its write still pending; the descriptors must come
+    # back while the clients are still connected.
+    after = settle(start + args.slack, args.idle + args.grace + 30)
+    leaked = after > start + args.slack
+    failed += leaked
+    print(f"  {'FAIL' if leaked else 'ok  '} {fn.__name__.replace('_', ' ')}, still connected: "
+          f"{start} open before {len(held)} clients, {after} after"
+          f"{f' ({errors} raised client-side)' if errors else ''}", flush=True)
+    for s in held:
+        try:
+            s.close()
+        except Exception:
+            pass
 
 sys.exit(1 if failed else 0)

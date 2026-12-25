@@ -74,8 +74,9 @@ def acceptLoop (ctx : Context) (slots : Slots)
     -- moment later, rather than ending the loop: the daemon would otherwise go on running
     -- without ever accepting another connection, long after the descriptors came back.
     let accepted : Except IO.Error Net.Stream ←
-      try Except.ok <$> Net.Tcp.accept server ctx.config.idleTimeoutSeconds
-        ctx.config.closeGraceSeconds
+      try
+        Except.ok <$> Net.Tcp.accept server ctx.config.idleTimeoutSeconds
+          ctx.config.closeGraceSeconds
       catch e => pure (Except.error e)
     let client ← match accepted with
       | .ok client => pure client

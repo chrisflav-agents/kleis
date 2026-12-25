@@ -240,7 +240,8 @@ def boundsTests : IO Unit := do
     -- the descriptors are counted, so each holds one of its own.
     let flood := ByteArray.mk (Array.replicate (64 * 1024 * 1024) (0x61 : UInt8))
     let stalled (idleSeconds closeGraceSeconds : Nat) (closeIt : Bool) :
-        IO (Std.Internal.UV.TCP.Socket × Except String Unit × Nat) := do
+        IO (Std.Internal.UV.TCP.Socket × Except String Unit × Nat × Task (Except IO.Error
+          (Except String Unit))) := do
       let peer ← IO.asTask (prio := .dedicated) do
         match ← IO.wait (← server.accept).result? with
         | some (.ok sock) => pure sock
@@ -254,19 +255,27 @@ def boundsTests : IO Unit := do
       IO.sleep 300
       let t0 ← IO.monoMsNow
       if closeIt then s.close
-      let wrote ← IO.ofExcept (← IO.wait writer)
-      return (peerSock, wrote, (← IO.monoMsNow) - t0)
-    let (warm, _, _) ← stalled 0 1 true
+      -- Bounded, so that a write left blocked fails the check rather than hanging the run;
+      -- closing the peer, which the caller does, ends it then.
+      let timeout ← IO.asTask (prio := .dedicated) do
+        IO.sleep 15000
+        return Except.error "the write was still blocked after 15 s"
+      let wrote ← IO.ofExcept (← IO.waitAny [writer, timeout])
+      return (peerSock, wrote, (← IO.monoMsNow) - t0, writer)
+    let (warm, _, _, _) ← stalled 0 1 true
     warm.close
     let before ← Net.openDescriptors
     let mut peers := #[]
+    let mut writers := #[]
     let mut failures := 0
     let mut slowest := 0
     let mut fastest := 1000000
     for _ in [0:5] do
-      let (peerSock, wrote, waited) ← stalled 0 1 true
+      let (peerSock, wrote, waited, writer) ← stalled 0 1 true
       peers := peers.push peerSock
-      if wrote matches .error _ then failures := failures + 1
+      writers := writers.push writer
+      if let .error e := wrote then
+        if (e.splitOn "still blocked").length == 1 then failures := failures + 1
       slowest := slowest.max waited
       fastest := fastest.min waited
     let after ← Net.openDescriptors
@@ -278,19 +287,34 @@ def boundsTests : IO Unit := do
       (after.getD 0 ≤ before.getD 0 + peers.size + 2)
       s!"{before} before 5 stalled peers, {after} after"
     for p in peers do p.close
+    for w in writers do let _ ← IO.wait w
 
     -- The idle timer closes such a stream without waiting for a shutdown at all, and the
     -- blocked write fails with the reason.
+    IO.sleep 200
     let before ← Net.openDescriptors
-    let (peerSock, wrote, waited) ← stalled 1 300 false
+    peers := #[]
+    writers := #[]
+    let mut idleFailures := 0
+    let mut said := ""
+    slowest := 0
+    for _ in [0:4] do
+      let (peerSock, wrote, waited, writer) ← stalled 1 300 false
+      peers := peers.push peerSock
+      writers := writers.push writer
+      slowest := slowest.max waited
+      match wrote with
+      | .error e => if (e.splitOn "idle_timeout_seconds").length != 1 then
+          idleFailures := idleFailures + 1 else said := e
+      | .ok () => said := "the write succeeded"
     let after ← Net.openDescriptors
-    let (idleFailed, said) := match wrote with
-      | .error e => ((e.splitOn "idle_timeout_seconds").length != 1, e)
-      | .ok () => (false, "the write succeeded")
-    check "a write the idle timer cuts off fails with the reason" idleFailed said
-    check "after the idle timeout, not the shutdown deadline" (waited < 10000) s!"{waited} ms"
+    check "a write the idle timer cuts off fails with the reason" (idleFailures == 4)
+      s!"{idleFailures} of 4: {said}"
+    check "after the idle timeout, not the shutdown deadline" (slowest < 10000) s!"{slowest} ms"
     check "and the idle close gives the descriptor back while the peer stays"
-      (after.getD 0 ≤ before.getD 0 + 1 + 2) s!"{before} before, {after} after"
-    peerSock.close
+      (after.getD 0 ≤ before.getD 0 + peers.size + 2)
+      s!"{before} before 4 stalled peers, {after} after"
+    for p in peers do p.close
+    for w in writers do let _ ← IO.wait w
 
 end KleisTests
