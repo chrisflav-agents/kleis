@@ -145,6 +145,15 @@ def boundsTests : IO Unit := do
   check "a session takes a retried write from a moved buffer"
     (← Net.Tls.acceptsMovingWrite session)
 
+  group "an accept that keeps failing"
+  checkEq "is tried again after 100 ms at first" (Proxy.acceptRetryDelay 0) 100
+  checkEq "then after twice as long each time" (Proxy.acceptRetryDelay 400) 800
+  checkEq "up to 5 s" (Proxy.acceptRetryDelay 3200) 5000
+  checkEq "and no longer" (Proxy.acceptRetryDelay 5000) 5000
+  check "its first failure is logged" (Proxy.logAcceptFailure 1000 none)
+  check "the next ones within a minute are not" (!Proxy.logAcceptFailure 50000 (some 1000))
+  check "one a minute later is" (Proxy.logAcceptFailure 61000 (some 1000))
+
   group "connections give their descriptors back"
   match ← Net.openDescriptors with
   | none => say "  (skipped: this system does not list a process's descriptors)"
@@ -179,6 +188,29 @@ def boundsTests : IO Unit := do
     check "a connection reset by its peer is read as failed" (resets > 0) s!"{resets} of 40"
     check "and closing it gives its descriptor back"
       (after.getD 0 ≤ before.getD 0 + 2) s!"{before} before 40 resets, {after} after"
+
+    -- A read in one task that sees the reset while the stream is closed from two others —
+    -- its owner and the idle timer, say — at staggered moments around it: whichever way they
+    -- interleave, no close asks for a shutdown of the failed socket, and nothing leaks.
+    let raceRound (i : Nat) : IO Unit := do
+      let peer ← acceptAndReset
+      let client ← Net.Tcp.connect "127.0.0.1" port (idleSeconds := 300)
+      client.write (Bytes.ofString "GET / HTTP/1.1\r\nHo")
+      let reader ← IO.asTask (prio := .dedicated) do
+        for _ in [0:3] do
+          let b ← client.read 4096
+          if b.size == 0 then break
+      let _ ← IO.wait peer
+      if i % 4 != 0 then IO.sleep (UInt32.ofNat (i % 4))
+      let closers ← (List.range 2).mapM fun _ => IO.asTask (prio := .dedicated) client.close
+      for c in closers do let _ ← IO.wait c
+      let _ ← IO.wait reader
+    raceRound 0
+    let before ← Net.openDescriptors
+    for i in [0:60] do raceRound i
+    let after ← Net.openDescriptors
+    check "closing from two tasks while a third reads the reset gives the descriptor back"
+      (after.getD 0 ≤ before.getD 0 + 2) s!"{before} before 60 rounds, {after} after"
 
     -- An origin that does not speak TLS: the handshake fails, and the connection under it
     -- is closed then rather than when the idle timeout gets to it.
