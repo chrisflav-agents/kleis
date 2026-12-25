@@ -1,5 +1,6 @@
 # The build context is the repository root, but the Dockerfiles COPY only lean-toolchain,
-# lakefile.lean, lake-manifest.json, Kleis*.lean, Main.lean, Kleis/, ffi/, extensions/ and
+# lakefile.lean, lake-manifest.json, Kleis*.lean, Main.lean, Kleis/, ffi/, extensions/,
+# scripts/openssl-headers.sh and
 # (mail image) extensions/mail/kleis-mail-gateway.py. Everything else stays out of the
 # context, and so out of layers and the cache key.
 .git
@@ -20,4 +21,5 @@ data/
 docs/
 examples/
 scripts/
+!scripts/openssl-headers.sh
 KleisTests/

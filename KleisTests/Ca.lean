@@ -149,4 +149,116 @@ def tlsTests : IO Unit := do
   let _ ← IO.wait rejectTask
   check "an untrusted CA is rejected by the client" rejected
 
+/-- A leaf for `names`, valid from `notBefore` to `notAfter`, signed by `issuerSecret` under
+`issuerName`: the chain a server presents (leaf, then `issuerPem`) and its key. -/
+private def leafFor (issuerSecret issuerName : Bytes) (issuerPem : String) (names : List String)
+    (notBefore notAfter : Nat) : IO Ca.Pair := do
+  let secret ← Ca.randomScalar
+  let some point := X509.uncompressedPoint secret
+    | throw (IO.userError "the generated key is not on the curve")
+  let spec : X509.Spec := {
+    serial := ← Ca.randomSerial, commonName := names.headD "", organization := some "kleis"
+    altNames := names, notBefore, notAfter, isCa := false }
+  let der ← IO.ofExcept (X509.certificate spec point issuerSecret (some issuerName))
+  let keyPem ← IO.ofExcept (X509.privateKeyPem secret)
+  return { keyPem, certPem := X509.certificatePem der ++ issuerPem }
+
+/-- What became of a client session that met a server presenting a given chain. -/
+private structure Meeting where
+  /-- How the client's handshake ended. -/
+  progress : Net.Tls.Progress
+  /-- Why, if it failed. -/
+  error : String
+  /-- Whether plaintext the client tried to write afterwards reached the server. -/
+  leaked : Bool
+
+/-- A client session for `host` trusting `clientCtx`, against a server presenting `pair`, run
+face to face over the sessions' memory BIOs; then the client tries to send a request anyway. -/
+private def meet (clientCtx : Net.Tls.Context) (host : String) (pair : Ca.Pair) : IO Meeting := do
+  let server ← Net.Tls.mkSession (← Net.Tls.mkServerContext pair.certPem pair.keyPem) true ""
+  let client ← Net.Tls.mkSession clientCtx false host
+  let mut progress := Net.Tls.Progress.wantMore
+  for _ in [0:16] do
+    progress ← Net.Tls.handshake client
+    let toServer ← Net.Tls.pull client
+    if toServer.size > 0 then Net.Tls.feed server toServer
+    let _ ← Net.Tls.handshake server
+    let toClient ← Net.Tls.pull server
+    if toClient.size > 0 then Net.Tls.feed client toClient
+    if progress != .wantMore then break
+  let error ← Net.Tls.lastError client
+  let leaked ← try
+      let _ ← Net.Tls.writeRaw client (Bytes.ofString "Authorization: Bearer secret")
+      Net.Tls.feed server (← Net.Tls.pull client)
+      let _ ← Net.Tls.handshake server
+      pure ((← Net.Tls.readRaw server 4096).size != 0)
+    catch _ => pure false
+  return { progress, error, leaked }
+
+def tlsRefusalTests : IO Unit := do
+  group "the TLS client refuses a server it cannot verify (FFI)"
+  let root ← Ca.loadOrCreateRoot
+  let caFile := ((← Dirs.ca) / "ca.crt").toString
+  Store.writePublic (System.FilePath.mk caFile) root.pem
+  let clientCtx ← Net.Tls.mkClientContext caFile
+  let now ← Store.now
+  let valid (names : List String) := leafFor root.secret root.issuerName root.pem names
+    (now - 3600) (now + 86400)
+  let refused (what : String) (m : Meeting) (reason : String) : IO Unit := do
+    check s!"{what}: the handshake fails" (m.progress == .failed) (repr m.progress |>.pretty)
+    check s!"{what}: saying why" ((m.error.splitOn reason).length > 1) m.error
+    check s!"{what}: and nothing written afterwards reaches the server" (!m.leaked)
+
+  -- The case every refusal below is measured against: a correct chain is accepted.
+  let good ← meet clientCtx "api.example.test" (← valid ["api.example.test"])
+  check "a certificate for the host from the trusted CA is accepted" (good.progress == .done)
+    good.error
+  check "and what the client writes then reaches the server" good.leaked
+  let byIp ← meet clientCtx "127.0.0.1" (← valid ["127.0.0.1"])
+  check "an IP address is checked against the certificate's IP addresses" (byIp.progress == .done)
+    byIp.error
+
+  refused "a certificate for another host"
+    (← meet clientCtx "api.example.test" (← valid ["other.example.test"])) "hostname mismatch"
+  refused "a certificate for another IP address"
+    (← meet clientCtx "127.0.0.2" (← valid ["127.0.0.1"])) "IP address mismatch"
+
+  -- A CA nobody told the client to trust, with a leaf for exactly the right name.
+  let otherSecret ← Ca.randomScalar
+  let some otherPoint := X509.uncompressedPoint otherSecret
+    | check "an untrusted CA is generated" false
+  let otherName := X509.name "untrusted test CA" (some "kleis")
+  let otherSpec : X509.Spec := {
+    serial := ← Ca.randomSerial, commonName := "untrusted test CA", organization := some "kleis"
+    notBefore := now - 3600, notAfter := now + 86400, isCa := true }
+  let otherDer ← IO.ofExcept (X509.certificate otherSpec otherPoint otherSecret)
+  let untrusted ← leafFor otherSecret otherName (X509.certificatePem otherDer)
+    ["api.example.test"] (now - 3600) (now + 86400)
+  refused "a certificate from an untrusted CA, its root sent along"
+    (← meet clientCtx "api.example.test" untrusted) "self-signed certificate in certificate chain"
+  let untrustedLeaf ← leafFor otherSecret otherName "" ["api.example.test"]
+    (now - 3600) (now + 86400)
+  refused "a certificate from an untrusted CA, alone"
+    (← meet clientCtx "api.example.test" untrustedLeaf) "unable to get local issuer certificate"
+
+  let expired ← leafFor root.secret root.issuerName root.pem ["api.example.test"]
+    (now - 2 * 86400) (now - 86400)
+  refused "an expired certificate" (← meet clientCtx "api.example.test" expired)
+    "certificate has expired"
+  let early ← leafFor root.secret root.issuerName root.pem ["api.example.test"]
+    (now + 86400) (now + 2 * 86400)
+  refused "a certificate not valid yet" (← meet clientCtx "api.example.test" early)
+    "certificate is not yet valid"
+
+  -- OpenSSL 4 checks a name's syntax when it is set, before anything is sent: a name no
+  -- certificate could carry fails the session there, with no handshake at all.
+  for (what, host) in [("a trailing dot", "api.example.test."), ("an empty label", "api..test"),
+                       ("a space", "api example.test")] do
+    let message ← try
+        let _ ← Net.Tls.mkSession clientCtx false host
+        pure ""
+      catch e => pure (toString e)
+    check s!"a host with {what} is refused when the session is created"
+      ((message.splitOn "could not set the host").length > 1) message
+
 end KleisTests
