@@ -422,7 +422,6 @@ theorem bytesOfList_data (b : ByteArray) : bytesOfList b.data.toList = b := by
 /-- The UTF-8 bytes of a string decode to that string. -/
 theorem fromUTF8?_toByteArray (s : String) : String.fromUTF8? s.toByteArray = some s := by
   simp [String.fromUTF8?, s.isValidUTF8]
-  rfl
 
 /-- The main induction: an item no deeper than `fuel` decodes from its own
 encoding, followed by anything at all, and leaves exactly that anything. -/
