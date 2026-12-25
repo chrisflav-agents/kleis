@@ -55,6 +55,17 @@ def ofSocket (sock : Socket) (describe : String) (idleSeconds : Nat := 0) : IO S
   -- relaying the stream records it, instead of a read ending as if the peer had closed.
   let ended : IO Bytes := do
     if ← idled.get then throw (IO.userError idleMessage) else return ByteArray.empty
+  -- Whether a receive or a send on the socket failed: a reset peer, say.  `close` then
+  -- leaves the socket to be closed when the last reference to it goes, without asking
+  -- for a shutdown first.  After a failed receive libuv no longer counts the socket as
+  -- writable and refuses a shutdown at once, and Lean's `Socket.shutdown` keeps the
+  -- reference it took on the socket when that happens: the socket is then never
+  -- finalized, and its descriptor stays open for as long as the process runs.  Every
+  -- client that reset its connection to the proxy used to leave one behind.
+  let failed ← IO.mkRef false
+  -- The receive last started, so that `close` can tell whether it failed in the moment
+  -- before it was cancelled, which no read was there to see.
+  let lastRecv ← IO.mkRef (none : Option (Task (Option (Except IO.Error (Option ByteArray)))))
   let timer ← if idleSeconds == 0 then pure none
     else some <$> Std.Internal.UV.Timer.mk (UInt64.ofNat (idleSeconds * 1000)) false
   let close : IO Unit := do
@@ -67,7 +78,19 @@ def ofSocket (sock : Socket) (describe : String) (idleSeconds : Nat := 0) : IO S
       -- A receive still pending holds the socket until the peer sends or closes, which a
       -- peer that has gone away never does.
       try sock.cancelRecv catch _ => pure ()
-      try await (← sock.shutdown) catch _ => pure ()
+      if let some r ← lastRecv.get then
+        if ← IO.hasFinished r then
+          if let some (.error _) := r.get then failed.set true
+      lastRecv.set none
+      -- Only a socket libuv will still shut down: see `failed`.  Either way the
+      -- descriptor is closed once nothing refers to the socket any more, which with the
+      -- stream closed is as soon as its owner lets go of it.
+      -- Not waited for: a shutdown waits behind a send still pending, and a peer that
+      -- stopped reading without going away would keep whoever closed the stream — the
+      -- task serving a connection, and its slot — waiting with it.  The shutdown keeps
+      -- the socket alive until it is done, and the socket is closed after it.
+      if !(← failed.get) then
+        try discard sock.shutdown catch _ => pure ()
   if let some t := timer then
     let fired ← t.next
     -- As in `Proxy.readHead`: the callback may run on libuv's own loop, where closing —
@@ -91,7 +114,10 @@ def ofSocket (sock : Socket) (describe : String) (idleSeconds : Nat := 0) : IO S
   return {
     read := fun max => do
       if ← closed.get then return ← ended
-      let received ← sock.recv? (UInt64.ofNat (max.max 1))
+      let received ← try sock.recv? (UInt64.ofNat (max.max 1))
+        catch e => failed.set true; throw e
+      let receivedTask := received.result?
+      lastRecv.set (some receivedTask)
       -- A `close` between the check above and the receive cancelled nothing, and the
       -- receive would hold the descriptor until the peer sent or closed; so it is
       -- cancelled here.  `close` sets the flag before it cancels, so one of the two
@@ -100,16 +126,19 @@ def ofSocket (sock : Socket) (describe : String) (idleSeconds : Nat := 0) : IO S
         try sock.cancelRecv catch _ => pure ()
         return ← ended
       -- `result?`, not `result!`: a receive `close` cancelled is dropped, not resolved.
-      let first ← IO.waitAny [received.result?.map fun r => some (r.getD (Except.ok none)), closedTask]
+      let first ← IO.waitAny [receivedTask.map fun r => some (r.getD (Except.ok none)), closedTask]
+      -- One that ended was seen here; only one `close` overtook needs looking at again.
+      if first.isSome then lastRecv.set none
       match first with
       | none => ended
-      | some (.error e) => throw e
+      | some (.error e) => failed.set true; throw e
       | some (.ok none) => ended
       | some (.ok (some b)) => touch; return b
     write := fun b => do
       if b.size == 0 then pure () else
         if ← idled.get then throw (IO.userError idleMessage)
-        await (← sock.send #[b])
+        try await (← sock.send #[b])
+        catch e => failed.set true; throw e
         touch
     close
     describe

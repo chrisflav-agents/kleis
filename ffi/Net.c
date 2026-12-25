@@ -65,3 +65,24 @@ LEAN_EXPORT lean_obj_res kleis_set_umask(uint32_t mask, lean_obj_arg w) {
     mode_t old = umask((mode_t)mask);
     return lean_io_result_mk_ok(lean_box_uint32((uint32_t)old));
 }
+
+/*
+ * The limit on open descriptors.  The soft limit is raised to the hard one first, as far
+ * as the kernel allows: every connection the proxy serves costs at least two, and a soft
+ * limit of 1024 — what most systems start a service with — is reached long before the
+ * hard one.  Returns the soft limit in force afterwards, 0 if it is unlimited or unknown.
+ */
+#include <sys/resource.h>
+
+LEAN_EXPORT lean_obj_res kleis_raise_nofile_limit(lean_obj_arg w) {
+    (void)w;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return lean_io_result_mk_ok(lean_box_uint64(0));
+    if (rl.rlim_cur != RLIM_INFINITY && (rl.rlim_max == RLIM_INFINITY || rl.rlim_cur < rl.rlim_max)) {
+        struct rlimit raised = rl;
+        raised.rlim_cur = rl.rlim_max;
+        if (setrlimit(RLIMIT_NOFILE, &raised) == 0) rl = raised;
+    }
+    if (rl.rlim_cur == RLIM_INFINITY) return lean_io_result_mk_ok(lean_box_uint64(0));
+    return lean_io_result_mk_ok(lean_box_uint64((uint64_t)rl.rlim_cur));
+}

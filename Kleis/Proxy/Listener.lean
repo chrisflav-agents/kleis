@@ -1,4 +1,5 @@
 import Kleis.Proxy.Session
+import Kleis.Net.Descriptors
 
 /-!
 # The accept loop
@@ -48,7 +49,14 @@ from `Kleis.Model` through `Kleis.Policy` is total, and the loops that are not
 are the ones whose whole purpose is to run forever. -/
 partial def acceptLoop (ctx : Context) (slots : Slots)
     (server : Std.Internal.UV.TCP.Socket) : IO Unit := do
-  let client ← Net.Tcp.accept server ctx.config.idleTimeoutSeconds
+  -- An accept that fails — out of descriptors, most likely — is said and tried again a
+  -- moment later, rather than ending the loop: the daemon would otherwise go on running
+  -- without ever accepting another connection, long after the descriptors came back.
+  let accepted ← try some <$> Net.Tcp.accept server ctx.config.idleTimeoutSeconds
+    catch e => do
+      try log s!"kleis: accepting a connection failed: {e}" catch _ => pure ()
+      pure none
+  let some client := accepted | IO.sleep 100; acceptLoop ctx slots server
   let peer := client.describe
   if ← slots.take then
     -- The slot is given back however the task ends, a `log` that throws on a broken
@@ -72,10 +80,34 @@ partial def acceptLoop (ctx : Context) (slots : Slots)
     log s!"kleis: {peer}: refused, {slots.cap} connections are already being served"
   acceptLoop ctx slots server
 
+/-- Watch the open descriptors against the limit, every `intervalMs`, and warn once each
+time they pass 80 % of it: a daemon that runs out cannot accept another connection, and
+clients see only resets and empty replies.  Quiet again once they are back under 70 %. -/
+partial def watchDescriptors (limit : Nat) (intervalMs : UInt32 := 10000)
+    (warned : Bool := false) : IO Unit := do
+  IO.sleep intervalMs
+  let warned ← match ← Net.openDescriptors with
+    | none => return
+    | some used =>
+      if !warned && Net.pastShare used limit 80 then
+        try log s!"kleis: warning: {used} of {limit} open files in use; raise LimitNOFILE \
+          (systemd) or `ulimit -n`, or lower [limits] max_connections"
+        catch _ => pure ()
+        pure true
+      else pure (warned && Net.pastShare used limit 70)
+  watchDescriptors limit intervalMs warned
+
 /-- Serve until the process ends. -/
 def serve (ctx : Context) : IO Unit := do
+  let limit := (← Net.raiseOpenFileLimit).toNat
   let (server, port) ← Net.Tcp.listen ctx.config.listenHost ctx.config.listenPort
   log s!"kleis: listening on {ctx.config.listenHost}:{port}"
+  if limit > 0 then
+    -- A connection being served holds two descriptors, a client's and an origin's.
+    if 2 * ctx.config.maxConnections + 64 > limit then
+      log s!"kleis: warning: {limit} open files allowed, fewer than {ctx.config.maxConnections} \
+        connections ([limits] max_connections) may need; raise LimitNOFILE or lower it"
+    let _ ← IO.asTask (prio := .dedicated) (watchDescriptors limit)
   let _ ← IO.asTask (prio := .dedicated) (ctx.watch log (onRevocations := do
     voidDeadApprovals ctx (← Approval.listMeta) (← Store.now)))
   let registry ← ctx.registry.get
