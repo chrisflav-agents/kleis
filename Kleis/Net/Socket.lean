@@ -85,8 +85,12 @@ def ofSocket (sock : Socket) (describe : String) (idleSeconds : Nat := 0) : IO S
       -- Only a socket libuv will still shut down: see `failed`.  Either way the
       -- descriptor is closed once nothing refers to the socket any more, which with the
       -- stream closed is as soon as its owner lets go of it.
+      -- Not waited for: a shutdown waits behind a send still pending, and a peer that
+      -- stopped reading without going away would keep whoever closed the stream — the
+      -- task serving a connection, and its slot — waiting with it.  The shutdown keeps
+      -- the socket alive until it is done, and the socket is closed after it.
       if !(← failed.get) then
-        try await (← sock.shutdown) catch _ => pure ()
+        try discard sock.shutdown catch _ => pure ()
   if let some t := timer then
     let fired ← t.next
     -- As in `Proxy.readHead`: the callback may run on libuv's own loop, where closing —

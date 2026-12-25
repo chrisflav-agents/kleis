@@ -167,10 +167,18 @@ class Handler(BaseHTTPRequestHandler):
     do_PUT = _dispatch
 
 
+class Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        # A client that goes away mid-response is what some tests are about; only a
+        # failure of the origin itself is worth a traceback.
+        if not isinstance(sys.exc_info()[1], (ConnectionError, ssl.SSLError)):
+            super().handle_error(request, client_address)
+
+
 if __name__ == "__main__":
     # Threaded: a proxy that keeps connections to its origins alive would
     # otherwise hold the only thread on an idle one.
-    server = ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler)
+    server = Server(("127.0.0.1", int(sys.argv[1])), Handler)
     # With a certificate and key, serve TLS: that is the case the intercepting
     # mode has to work against, and the proxy verifies this certificate the way
     # it would verify a real origin's.
