@@ -2,6 +2,7 @@ import Kleis.Net.Resolve
 import Kleis.Net.Stream
 import Std.Internal.UV.TCP
 import Std.Internal.UV.Timer
+import Std.Sync.Mutex
 
 /-!
 # TCP
@@ -68,13 +69,24 @@ def ofSocket (sock : Socket) (describe : String) (idleSeconds : Nat := 0) : IO S
   let lastRecv ← IO.mkRef (none : Option (Task (Option (Except IO.Error (Option ByteArray)))))
   let timer ← if idleSeconds == 0 then pure none
     else some <$> Std.Internal.UV.Timer.mk (UInt64.ofNat (idleSeconds * 1000)) false
+  -- Held while a read starts a receive and records it, and while `close` cancels it and
+  -- decides on a shutdown.  Without it a receive could fail between the two steps of a
+  -- read, and a `close` in another task — a tunnel's other half, the idle timer — would
+  -- find no failed receive to look at and ask for the shutdown libuv refuses: see `failed`.
+  let lock ← Std.BaseMutex.new
+  let exclusive : ∀ {α : Type}, IO α → IO α := fun act => do
+    lock.lock
+    try act finally lock.unlock
   let close : IO Unit := do
-    if !(← closed.get) then
-      closed.set true
-      closedSignal.resolve ()
-      -- Stopping the timer drops its promise, and with it the task below holding this
-      -- closure, so a stream closed in time keeps nothing alive.
-      if let some t := timer then t.stop
+    -- Taken and set at once: the owner and the idle timer may close the stream together,
+    -- and a second shutdown, after the first was done, would be refused like one after a
+    -- failed receive.
+    if ← closed.modifyGet fun c => (c, true) then return
+    closedSignal.resolve ()
+    -- Stopping the timer drops its promise, and with it the task below holding this
+    -- closure, so a stream closed in time keeps nothing alive.
+    if let some t := timer then t.stop
+    exclusive do
       -- A receive still pending holds the socket until the peer sends or closes, which a
       -- peer that has gone away never does.
       try sock.cancelRecv catch _ => pure ()
@@ -113,25 +125,28 @@ def ofSocket (sock : Socket) (describe : String) (idleSeconds : Nat := 0) : IO S
     if let some t := timer then t.reset
   return {
     read := fun max => do
-      if ← closed.get then return ← ended
-      let received ← try sock.recv? (UInt64.ofNat (max.max 1))
-        catch e => failed.set true; throw e
-      let receivedTask := received.result?
-      lastRecv.set (some receivedTask)
-      -- A `close` between the check above and the receive cancelled nothing, and the
-      -- receive would hold the descriptor until the peer sent or closed; so it is
-      -- cancelled here.  `close` sets the flag before it cancels, so one of the two
-      -- always sees the other's receive.
-      if ← closed.get then
-        try sock.cancelRecv catch _ => pure ()
-        return ← ended
+      -- Under the lock, so that `close` either comes first and no receive is started, or
+      -- comes after and finds this one recorded: to cancel it, or to see that it failed.
+      -- `close` sets the flag before it takes the lock.
+      let started ← exclusive do
+        if ← closed.get then return none
+        let received ← try sock.recv? (UInt64.ofNat (max.max 1))
+          catch e => failed.set true; throw e
+        lastRecv.set (some received.result?)
+        return some received.result?
+      let some receivedTask := started | ended
       -- `result?`, not `result!`: a receive `close` cancelled is dropped, not resolved.
       let first ← IO.waitAny [receivedTask.map fun r => some (r.getD (Except.ok none)), closedTask]
       -- One that ended was seen here; only one `close` overtook needs looking at again.
-      if first.isSome then lastRecv.set none
+      -- A failure is recorded before the receive is forgotten, so that `close` sees one or
+      -- the other.
+      if first.isSome then
+        exclusive do
+          if let some (.error _) := first then failed.set true
+          lastRecv.set none
       match first with
       | none => ended
-      | some (.error e) => failed.set true; throw e
+      | some (.error e) => throw e
       | some (.ok none) => ended
       | some (.ok (some b)) => touch; return b
     write := fun b => do
