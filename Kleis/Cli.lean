@@ -81,8 +81,8 @@ def say (message : String) : IO Unit := do
   (← IO.getStdout).flush
 
 /-- Read a value that may be given inline, as `@file`, or on standard input. -/
-def readValue (given : Option String) : IO String := do
-  match given with
+def readValue (arg : Option String) : IO String := do
+  match arg with
   | some v =>
     if v.startsWith "@" then IO.FS.readFile (Str.stripPrefix v "@")
     else if v == "-" then do pure (← (← IO.getStdin).readToEnd)
@@ -94,8 +94,8 @@ def readValue (given : Option String) : IO String := do
 Request bodies are not text.  A `git-receive-pack` body is pkt-lines followed
 by a packfile, and reading it as UTF-8 fails outright — which would make
 `kleis check` useless for exactly the bodies it is most needed for. -/
-def readBytes (given : Option String) : IO Bytes := do
-  match given with
+def readBytes (arg : Option String) : IO Bytes := do
+  match arg with
   | some v =>
     if v.startsWith "@" then IO.FS.readBinFile (Str.stripPrefix v "@")
     else if v == "-" then do pure (← (← IO.getStdin).readBinToEnd)
