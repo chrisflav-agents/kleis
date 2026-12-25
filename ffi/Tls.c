@@ -27,6 +27,16 @@
 #include <openssl/x509.h>
 #include <openssl/pem.h>
 #include <openssl/evp.h>
+#include <openssl/x509v3.h>
+
+/* The binaries link the static OpenSSL inside the Lean toolchain (4.x since Lean v4.37.1);
+ * scripts/openssl-headers.sh installs the headers of that same release for lakefile.lean to
+ * compile against.  Older headers mean that script was not run and a distribution's libssl-dev
+ * was picked up instead: compiling against one OpenSSL and linking another is refused here at
+ * build time, and kleis_check_version refuses at run time what this cannot see. */
+#if OPENSSL_VERSION_MAJOR < 4
+#error "ffi/Tls.c needs the OpenSSL 4 headers matching the linked library: run scripts/openssl-headers.sh"
+#endif
 
 /* ------------------------------------------------------------------ */
 /* External classes                                                     */
@@ -87,11 +97,28 @@ static lean_obj_res mk_bytes(const unsigned char *data, size_t len) {
 /* Contexts                                                             */
 /* ------------------------------------------------------------------ */
 
+/* Fails unless the OpenSSL running is the major.minor release this file was compiled
+ * against.  Within a minor release OpenSSL keeps its ABI; across one, a macro that expands
+ * to a ctrl code or a constant could mean something else to the library. */
+static lean_obj_res check_version(void) {
+    unsigned long linked = OpenSSL_version_num();
+    if ((linked >> 20) != ((unsigned long)OPENSSL_VERSION_NUMBER >> 20)) {
+        char buf[256];
+        snprintf(buf, sizeof(buf),
+                 "the TLS shim was compiled against OpenSSL %s but runs with %s",
+                 OPENSSL_VERSION_TEXT, OpenSSL_version(OPENSSL_VERSION));
+        return io_error(buf);
+    }
+    return NULL;
+}
+
 /* A client context.  Verification is always on: this proxy exists to hold a
  * credential, and a credential handed to an unauthenticated peer is worse than
  * no proxy at all.  caFile may be empty for the system trust store. */
 LEAN_EXPORT lean_obj_res kleis_tls_ctx_client(b_lean_obj_arg ca_file, lean_obj_arg w) {
     (void)w;
+    lean_obj_res mismatch = check_version();
+    if (mismatch) return mismatch;
     ensure_classes();
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) return io_error_ssl("could not create a TLS client context");
@@ -136,6 +163,8 @@ LEAN_EXPORT lean_obj_res kleis_tls_ctx_server(b_lean_obj_arg cert_pem,
                                              b_lean_obj_arg key_pem,
                                              lean_obj_arg w) {
     (void)w;
+    lean_obj_res mismatch = check_version();
+    if (mismatch) return mismatch;
     ensure_classes();
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
     if (!ctx) return io_error_ssl("could not create a TLS server context");
@@ -219,10 +248,16 @@ LEAN_EXPORT lean_obj_res kleis_tls_conn_new(b_lean_obj_arg ctx_obj,
             SSL_free(c->ssl); free(c);
             return io_error("a TLS client session needs the host it is for");
         }
-        /* Without SSL_set1_host the certificate is verified as a chain but not as
+        /* Without the name to check the certificate is verified as a chain but not as
          * belonging to the host we meant to reach, so a failure to set either is a
-         * failure to open the session, not something to carry on without. */
-        if (SSL_set_tlsext_host_name(c->ssl, host) != 1 || SSL_set1_host(c->ssl, host) != 1) {
+         * failure to open the session, not something to carry on without.  An IP
+         * literal is matched against the certificate's IP addresses, anything else
+         * against its DNS names; OpenSSL 4 checks a DNS name's syntax here and refuses
+         * one no certificate could carry, such as a trailing dot. */
+        ASN1_OCTET_STRING *ip = a2i_IPADDRESS(host);
+        int named = ip ? SSL_set1_ipaddr(c->ssl, host) : SSL_set1_dnsname(c->ssl, host);
+        ASN1_OCTET_STRING_free(ip);
+        if (named != 1 || SSL_set_tlsext_host_name(c->ssl, host) != 1) {
             SSL_free(c->ssl); free(c);
             return io_error_ssl("could not set the host the TLS session is for");
         }
@@ -273,13 +308,18 @@ LEAN_EXPORT lean_obj_res kleis_tls_handshake(b_lean_obj_arg conn_obj, lean_obj_a
     int err = SSL_get_error(c->ssl, r);
     if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
         return lean_io_result_mk_ok(lean_box(1));
+    /* A certificate that did not verify is named by why -- wrong host, unknown issuer,
+     * expired -- rather than by the generic "certificate verify failed" on the queue. */
+    long v = SSL_get_verify_result(c->ssl);
     unsigned long e = ERR_get_error();
-    if (e) ERR_error_string_n(e, c->last_error, sizeof(c->last_error));
-    else if (err == SSL_ERROR_SSL) {
-        long v = SSL_get_verify_result(c->ssl);
+    if (v != X509_V_OK) {
         snprintf(c->last_error, sizeof(c->last_error),
                  "certificate verification failed: %s",
                  X509_verify_cert_error_string(v));
+    } else if (e) {
+        ERR_error_string_n(e, c->last_error, sizeof(c->last_error));
+    } else if (err == SSL_ERROR_SSL) {
+        snprintf(c->last_error, sizeof(c->last_error), "the TLS handshake failed");
     } else {
         snprintf(c->last_error, sizeof(c->last_error),
                  "the peer closed the connection during the handshake");
