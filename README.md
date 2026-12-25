@@ -317,6 +317,23 @@ kleisd serves at most `[limits] max_connections` client connections at once
 (1024 by default, at least 1) and answers 503 to one more.  A value below 1 is a
 configuration error.
 
+Each connection being served holds at least two open files, the client's socket and
+the origin's, so the limit on open files has to be well above twice
+`max_connections`.  At startup kleisd raises its soft limit to the hard one and warns
+if that is still less than `2 × max_connections + 64`.  It also checks every 10 s
+and warns once the open files pass 80 % of the limit
+(`kleis: warning: <n> of <limit> open files in use`).  A process that runs out
+cannot accept connections, and clients then see resets, empty replies and aborted
+`CONNECT`s.  Under systemd the hard limit is the unit's `LimitNOFILE` (on NixOS,
+`systemd.services.kleisd.serviceConfig.LimitNOFILE`):
+
+```ini
+[Service]
+LimitNOFILE=65536
+```
+
+With Docker, use `--ulimit nofile=65536:65536`.
+
 ### Upgrading
 
 - `[limits] max_connections` below 1, which used to refuse every connection, is now

@@ -145,4 +145,60 @@ def boundsTests : IO Unit := do
   check "a session takes a retried write from a moved buffer"
     (← Net.Tls.acceptsMovingWrite session)
 
+  group "connections give their descriptors back"
+  match ← Net.openDescriptors with
+  | none => say "  (skipped: this system does not list a process's descriptors)"
+  | some _ =>
+    let (server, port) ← Net.Tcp.listen "127.0.0.1" 0
+    -- Accept one connection and let go of it with the client's bytes unread, which makes
+    -- the kernel reset the connection rather than close it.
+    let acceptAndReset : IO (Task (Except IO.Error Unit)) := IO.asTask (prio := .dedicated) do
+      let accepted ← IO.wait (← server.accept).result?
+      match accepted with
+      | some (.ok _) => IO.sleep 50
+      | _ => pure ()
+    let resetRound : IO Bool := do
+      let peer ← acceptAndReset
+      let client ← Net.Tcp.connect "127.0.0.1" port (idleSeconds := 300)
+      client.write (Bytes.ofString "GET / HTTP/1.1\r\nHo")
+      let _ ← IO.wait peer
+      let failed ← try
+          let _ ← client.read 4096
+          let _ ← client.read 4096
+          pure false
+        catch _ => pure true
+      client.close
+      return failed
+    -- Once first, so that whatever the runtime opens once is in the baseline.
+    let _ ← resetRound
+    let before ← Net.openDescriptors
+    let mut resets := 0
+    for _ in [0:40] do
+      if ← resetRound then resets := resets + 1
+    let after ← Net.openDescriptors
+    check "a connection reset by its peer is read as failed" (resets > 0) s!"{resets} of 40"
+    check "and closing it gives its descriptor back"
+      (after.getD 0 ≤ before.getD 0 + 2) s!"{before} before 40 resets, {after} after"
+
+    -- An origin that does not speak TLS: the handshake fails, and the connection under it
+    -- is closed then rather than when the idle timeout gets to it.
+    let notTls : IO Unit := do
+      let peer ← IO.asTask (prio := .dedicated) do
+        let accepted ← IO.wait (← server.accept).result?
+        if let some (.ok sock) := accepted then
+          let s ← Net.Tcp.ofSocket sock "origin"
+          s.write (Bytes.ofString "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+          s.close
+      try
+        let s ← Net.openOrigin clientCtx "https" "127.0.0.1" port (idleSeconds := 300)
+        s.close
+      catch _ => pure ()
+      let _ ← IO.wait peer
+    notTls
+    let before ← Net.openDescriptors
+    for _ in [0:40] do notTls
+    let after ← Net.openDescriptors
+    check "a failed TLS handshake with an origin gives its descriptor back"
+      (after.getD 0 ≤ before.getD 0 + 2) s!"{before} before 40 handshakes, {after} after"
+
 end KleisTests
