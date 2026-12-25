@@ -173,6 +173,7 @@ def sendStored (ctx : Context) (outgoing : Model.Request) : IO Approval.Result :
     | .error e => throw (IO.userError s!"the request to `{outgoing.host}` cannot be written: {e}")
   let origin ← Net.openOrigin ctx.clientCtx outgoing.scheme outgoing.host
     (UInt16.ofNat outgoing.port) (idleSeconds := ctx.config.idleTimeoutSeconds)
+    (closeGraceSeconds := ctx.config.closeGraceSeconds)
   try
     origin.write head
     if body.size > 0 then origin.write body

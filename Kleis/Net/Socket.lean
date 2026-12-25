@@ -34,8 +34,16 @@ With `idleSeconds` positive, a stream on which nothing has been read or written 
 long is closed, which ends a read blocked on it.  A peer that goes silent — a client killed
 mid-request, a tunnel whose two ends both wait for the other, an origin that stopped
 answering — would otherwise keep the task serving it, its thread, both descriptors and
-whatever it had buffered for as long as the daemon runs. -/
-def ofSocket (sock : Socket) (describe : String) (idleSeconds : Nat := 0) : IO Stream := do
+whatever it had buffered for as long as the daemon runs.
+
+Closing shuts the connection down gracefully, so that what was written goes out ahead of the
+end of the stream, but waits at most `closeGraceSeconds` for that: a shutdown waits behind a
+send still pending, and a peer that stopped reading without going away would otherwise keep
+the descriptor, and the writer blocked on it, until it read again.  Once the deadline passes
+the socket is closed anyway, and a write still pending fails.  With `closeGraceSeconds` zero,
+and always when the idle timer closes the stream, the socket is closed at once. -/
+def ofSocket (sock : Socket) (describe : String) (idleSeconds : Nat := 0)
+    (closeGraceSeconds : Nat := 5) : IO Stream := do
   let closed ← IO.mkRef false
   -- Resolved by `close`.  A read waits on it as well as on the socket, so closing the
   -- stream wakes a read blocked in another task: neither `shutdown` nor `cancelRecv`
@@ -69,7 +77,9 @@ def ofSocket (sock : Socket) (describe : String) (idleSeconds : Nat := 0) : IO S
   -- to it goes: a task still holding the stream — a tunnel's other half, a closure the
   -- runtime keeps — no longer keeps the descriptor with it.
   let release : IO Unit := try sock.close catch _ => pure ()
-  let close : IO Unit := do
+  -- `graceful` false skips the shutdown: the idle timer closes a stream nothing has moved on
+  -- for its whole timeout, a send still pending on it included, so nothing is left to flush.
+  let closeWith (graceful : Bool) : IO Unit := do
     -- Taken and set at once: the owner and the idle timer may close the stream together,
     -- and only one of them may ask for the shutdown, which the runtime refuses twice.
     if ← closed.modifyGet fun c => (c, true) then return
@@ -81,6 +91,7 @@ def ofSocket (sock : Socket) (describe : String) (idleSeconds : Nat := 0) : IO S
       -- A receive still pending holds the socket until the peer sends or closes, which a
       -- peer that has gone away never does.
       try sock.cancelRecv catch _ => pure ()
+      if !graceful || closeGraceSeconds == 0 then return none
       -- Refused at once on a socket whose receive or send failed (a peer that reset the
       -- connection): libuv no longer counts it as writable.
       try some <$> sock.shutdown catch _ => pure none
@@ -92,7 +103,24 @@ def ofSocket (sock : Socket) (describe : String) (idleSeconds : Nat := 0) : IO S
       -- still pending, and a peer that stopped reading without going away would keep
       -- whoever closed the stream — the task serving a connection, and its slot — waiting
       -- with it.  Closing never waits, so this may run on libuv's own loop.
-      let _ ← IO.mapTask (t := done.result?) fun _ => release
+      --
+      -- Nor for longer than the deadline: past it the socket is closed with the send still
+      -- pending, which fails it and wakes the writer, and gives the descriptor back.  Closing
+      -- a closed socket does nothing, so whichever of the two comes second is harmless.
+      let deadline ← try
+          some <$> Std.Internal.UV.Timer.mk (UInt64.ofNat (closeGraceSeconds * 1000)) false
+        catch _ => pure none
+      match deadline with
+      | none => release
+      | some d =>
+        let expired ← d.next
+        let _ ← IO.mapTask (t := expired.result?) fun r => do
+          if r.isSome then release
+        -- Stopping the deadline drops its promise, and the task above with it.
+        let _ ← IO.mapTask (t := done.result?) fun _ => do
+          release
+          d.stop
+  let close : IO Unit := closeWith true
   if let some t := timer then
     let fired ← t.next
     -- As in `Proxy.readHead`: the callback may run on libuv's own loop, where closing —
@@ -109,7 +137,7 @@ def ofSocket (sock : Socket) (describe : String) (idleSeconds : Nat := 0) : IO S
               h.putStrLn s!"kleis: {idleMessage}"
               h.flush
             catch _ => pure ()
-          close
+          closeWith false
   -- Activity puts the deadline off again.
   let touch : IO Unit := do
     if let some t := timer then t.reset
@@ -131,7 +159,9 @@ def ofSocket (sock : Socket) (describe : String) (idleSeconds : Nat := 0) : IO S
     write := fun b => do
       if b.size == 0 then pure () else
         if ← idled.get then throw (IO.userError idleMessage)
-        await (← sock.send #[b])
+        -- A send the idle timer's close cancelled fails with the reason, not as cancelled.
+        try await (← sock.send #[b])
+        catch e => if ← idled.get then throw (IO.userError idleMessage) else throw e
         touch
     close
     describe
@@ -142,14 +172,15 @@ def ofSocket (sock : Socket) (describe : String) (idleSeconds : Nat := 0) : IO S
 The error carries the last failure rather than the first: on a dual-stack host
 the first attempt is usually the one that was never going to work, and
 reporting it hides the reason the connection actually failed. -/
-def connect (host : String) (port : UInt16) (idleSeconds : Nat := 0) : IO Stream := do
+def connect (host : String) (port : UInt16) (idleSeconds : Nat := 0)
+    (closeGraceSeconds : Nat := 5) : IO Stream := do
   let addrs ← resolve host port
   let mut lastError : Option IO.Error := none
   for addr in addrs do
     let sock ← Socket.new
     try
       await (← sock.connect addr)
-      return ← ofSocket sock s!"tcp {host}:{port}" idleSeconds
+      return ← ofSocket sock s!"tcp {host}:{port}" idleSeconds closeGraceSeconds
     catch e =>
       -- Its descriptor back now, not when the runtime lets go of the socket.
       try sock.close catch _ => pure ()
@@ -206,7 +237,7 @@ The check and the connection are on the same resolved addresses: resolving once
 to check and letting `connect` resolve again would let a name that answers
 differently the second time — DNS rebinding — through the check. -/
 def connectChecked (host : String) (port : UInt16) (allow : Std.Net.SocketAddress → Bool)
-    (idleSeconds : Nat := 0) : IO Stream := do
+    (idleSeconds : Nat := 0) (closeGraceSeconds : Nat := 5) : IO Stream := do
   let addrs ← resolve host port
   let allowed := addrs.filter allow
   if allowed.isEmpty && !addrs.isEmpty then
@@ -216,7 +247,7 @@ def connectChecked (host : String) (port : UInt16) (allow : Std.Net.SocketAddres
     let sock ← Socket.new
     try
       await (← sock.connect addr)
-      return ← ofSocket sock s!"tcp {host}:{port}" idleSeconds
+      return ← ofSocket sock s!"tcp {host}:{port}" idleSeconds closeGraceSeconds
     catch e =>
       -- Its descriptor back now, not when the runtime lets go of the socket.
       try sock.close catch _ => pure ()
@@ -239,7 +270,8 @@ def listen (host : String) (port : UInt16) (backlog : Nat := 128) : IO (Socket �
   return (sock, actual)
 
 /-- Accept one connection. -/
-def accept (server : Socket) (idleSeconds : Nat := 0) : IO Stream := do
+def accept (server : Socket) (idleSeconds : Nat := 0) (closeGraceSeconds : Nat := 5) :
+    IO Stream := do
   let client ← await (← server.accept)
   let peer ← try
       let a ← client.getPeerName
@@ -247,7 +279,7 @@ def accept (server : Socket) (idleSeconds : Nat := 0) : IO Stream := do
         | .v4 x => toString x.addr
         | .v6 x => toString x.addr)
     catch _ => pure "unknown"
-  ofSocket client peer idleSeconds
+  ofSocket client peer idleSeconds closeGraceSeconds
 
 /-- The peer's address, for the `client_ip` fact. -/
 def peerAddress (sock : Socket) : IO String := do

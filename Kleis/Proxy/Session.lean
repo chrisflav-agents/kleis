@@ -212,7 +212,7 @@ def tunnelBlind (ctx : Context) (client : Net.Stream) (host : String) (port : Na
   let origin ← try
       Net.Tcp.connectChecked host (UInt16.ofNat port)
         (fun a => ctx.config.passthroughInternal || !Net.Tcp.isInternal a)
-        ctx.config.idleTimeoutSeconds
+        ctx.config.idleTimeoutSeconds ctx.config.closeGraceSeconds
     catch e => do
       refuse client 502 requestId s!"the origin could not be reached: {e}"
       if ctx.config.audit then

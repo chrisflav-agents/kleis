@@ -160,6 +160,11 @@ structure Config where
   goes silent otherwise holds a thread, two descriptors and its buffers for as long as
   the daemon runs. -/
   idleTimeoutSeconds : Nat := 300
+  /-- How long closing a connection waits for what was written to go out, in seconds,
+  before the socket is closed anyway.  A peer that stopped reading without going away
+  would otherwise keep the descriptor, and whatever was writing to it, until it read
+  again.  Zero closes at once, without a graceful shutdown. -/
+  closeGraceSeconds : Nat := 5
   /-- How many client connections are served at once.  One past it is answered 503 and
   closed: each holds a thread, and without a bound a burst of them would hold as many
   as it liked. -/
@@ -339,6 +344,7 @@ def Config.ofToml (source : String) : Except String Config := do
     maxRequestsPerConnection := ((limits.int? "max_requests_per_connection").getD 100).toNat
     upstreamIdleSeconds := ((limits.int? "upstream_idle_seconds").getD 30).toNat
     idleTimeoutSeconds := ((limits.int? "idle_timeout_seconds").getD 300).toNat
+    closeGraceSeconds := ((limits.int? "close_grace_seconds").getD 5).toNat
     maxConnections := maxConnections.toNat
     requireFormat := (requireFormat.getD 0).toNat
     audit := (j.bool? "audit").getD true

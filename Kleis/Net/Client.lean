@@ -86,11 +86,11 @@ def readResponse (s : Stream) (method : String) (maxBody : Nat) : IO Fetched := 
 /-- Open a connection to an origin, wrapping it in TLS when the scheme calls
 for it. -/
 def openOrigin (clientCtx : Tls.Context) (scheme host : String) (port : UInt16)
-    (allow : Option (Std.Net.SocketAddress → Bool) := none) (idleSeconds : Nat := 0) :
-    IO Stream := do
+    (allow : Option (Std.Net.SocketAddress → Bool) := none) (idleSeconds : Nat := 0)
+    (closeGraceSeconds : Nat := 5) : IO Stream := do
   let raw ← match allow with
-    | some a => Tcp.connectChecked host port a idleSeconds
-    | none => Tcp.connect host port idleSeconds
+    | some a => Tcp.connectChecked host port a idleSeconds closeGraceSeconds
+    | none => Tcp.connect host port idleSeconds closeGraceSeconds
   if scheme != "https" then return raw
   -- A handshake that fails — a certificate that does not verify, an origin that does
   -- not speak TLS — leaves the connection to whoever opened it, which here is nobody.

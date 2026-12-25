@@ -248,7 +248,7 @@ private def sendUpstream (ctx : Context) (job : Job) (outgoing : Model.Request)
     | .error e => throw (IO.userError s!"the request to `{outgoing.host}` cannot be written: {e}")
   let openFresh : IO Net.Stream :=
     Net.openOrigin ctx.clientCtx outgoing.scheme outgoing.host (UInt16.ofNat outgoing.port) allow
-      ctx.config.idleTimeoutSeconds
+      ctx.config.idleTimeoutSeconds ctx.config.closeGraceSeconds
   -- What the client sent past the end of this request's body, if anything: a
   -- pipelined request.  It is not relayed, and the client's connection is closed
   -- after this response so that it sends it again rather than have it lost.

@@ -233,4 +233,64 @@ def boundsTests : IO Unit := do
     check "a failed TLS handshake with an origin gives its descriptor back"
       (after.getD 0 ≤ before.getD 0 + 2) s!"{before} before 40 handshakes, {after} after"
 
+    -- A peer that connects and never reads, while kleis writes more than the two sockets'
+    -- buffers hold: the send stays pending, and a graceful shutdown would wait behind it for
+    -- as long as the peer stays.  Past the deadline the socket is closed anyway, which fails
+    -- the blocked write and gives the descriptor back.  The peers are still connected when
+    -- the descriptors are counted, so each holds one of its own.
+    let flood := ByteArray.mk (Array.replicate (64 * 1024 * 1024) (0x61 : UInt8))
+    let stalled (idleSeconds closeGraceSeconds : Nat) (closeIt : Bool) :
+        IO (Std.Internal.UV.TCP.Socket × Except String Unit × Nat) := do
+      let peer ← IO.asTask (prio := .dedicated) do
+        match ← IO.wait (← server.accept).result? with
+        | some (.ok sock) => pure sock
+        | some (.error e) => throw e
+        | none => throw (IO.userError "the accept was dropped")
+      let s ← Net.Tcp.connect "127.0.0.1" port idleSeconds closeGraceSeconds
+      let peerSock ← IO.ofExcept (← IO.wait peer)
+      let writer ← IO.asTask (prio := .dedicated) do
+        try s.write flood; pure (Except.ok ()) catch e => pure (Except.error (toString e))
+      -- Long enough for the write to fill both buffers and stall.
+      IO.sleep 300
+      let t0 ← IO.monoMsNow
+      if closeIt then s.close
+      let wrote ← IO.ofExcept (← IO.wait writer)
+      return (peerSock, wrote, (← IO.monoMsNow) - t0)
+    let (warm, _, _) ← stalled 0 1 true
+    warm.close
+    let before ← Net.openDescriptors
+    let mut peers := #[]
+    let mut failures := 0
+    let mut slowest := 0
+    let mut fastest := 1000000
+    for _ in [0:5] do
+      let (peerSock, wrote, waited) ← stalled 0 1 true
+      peers := peers.push peerSock
+      if wrote matches .error _ then failures := failures + 1
+      slowest := slowest.max waited
+      fastest := fastest.min waited
+    let after ← Net.openDescriptors
+    check "a write to a peer that never reads fails once the stream is closed"
+      (failures == 5) s!"{failures} of 5"
+    check "after the shutdown deadline" (fastest ≥ 500 && slowest < 10000)
+      s!"{fastest} ms to {slowest} ms"
+    check "and closing it gives its descriptor back while the peer stays"
+      (after.getD 0 ≤ before.getD 0 + peers.size + 2)
+      s!"{before} before 5 stalled peers, {after} after"
+    for p in peers do p.close
+
+    -- The idle timer closes such a stream without waiting for a shutdown at all, and the
+    -- blocked write fails with the reason.
+    let before ← Net.openDescriptors
+    let (peerSock, wrote, waited) ← stalled 1 300 false
+    let after ← Net.openDescriptors
+    let (idleFailed, said) := match wrote with
+      | .error e => ((e.splitOn "idle_timeout_seconds").length != 1, e)
+      | .ok () => (false, "the write succeeded")
+    check "a write the idle timer cuts off fails with the reason" idleFailed said
+    check "after the idle timeout, not the shutdown deadline" (waited < 10000) s!"{waited} ms"
+    check "and the idle close gives the descriptor back while the peer stays"
+      (after.getD 0 ≤ before.getD 0 + 1 + 2) s!"{before} before, {after} after"
+    peerSock.close
+
 end KleisTests
