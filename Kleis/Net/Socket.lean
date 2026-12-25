@@ -56,53 +56,43 @@ def ofSocket (sock : Socket) (describe : String) (idleSeconds : Nat := 0) : IO S
   -- relaying the stream records it, instead of a read ending as if the peer had closed.
   let ended : IO Bytes := do
     if ← idled.get then throw (IO.userError idleMessage) else return ByteArray.empty
-  -- Whether a receive or a send on the socket failed: a reset peer, say.  `close` then
-  -- leaves the socket to be closed when the last reference to it goes, without asking
-  -- for a shutdown first.  After a failed receive libuv no longer counts the socket as
-  -- writable and refuses a shutdown at once, and Lean's `Socket.shutdown` keeps the
-  -- reference it took on the socket when that happens: the socket is then never
-  -- finalized, and its descriptor stays open for as long as the process runs.  Every
-  -- client that reset its connection to the proxy used to leave one behind.
-  let failed ← IO.mkRef false
-  -- The receive last started, so that `close` can tell whether it failed in the moment
-  -- before it was cancelled, which no read was there to see.
-  let lastRecv ← IO.mkRef (none : Option (Task (Option (Except IO.Error (Option ByteArray)))))
   let timer ← if idleSeconds == 0 then pure none
     else some <$> Std.Internal.UV.Timer.mk (UInt64.ofNat (idleSeconds * 1000)) false
-  -- Held while a read starts a receive and records it, and while `close` cancels it and
-  -- decides on a shutdown.  Without it a receive could fail between the two steps of a
-  -- read, and a `close` in another task — a tunnel's other half, the idle timer — would
-  -- find no failed receive to look at and ask for the shutdown libuv refuses: see `failed`.
+  -- Held while a read checks the flag and starts a receive, and while `close` cancels it:
+  -- `close` either comes first and no receive is started on a socket being closed, or
+  -- comes after and finds the receive to cancel.
   let lock ← Std.BaseMutex.new
   let exclusive : ∀ {α : Type}, IO α → IO α := fun act => do
     lock.lock
     try act finally lock.unlock
+  -- Closing the socket gives its descriptor back now, rather than when the last reference
+  -- to it goes: a task still holding the stream — a tunnel's other half, a closure the
+  -- runtime keeps — no longer keeps the descriptor with it.
+  let release : IO Unit := try sock.close catch _ => pure ()
   let close : IO Unit := do
     -- Taken and set at once: the owner and the idle timer may close the stream together,
-    -- and a second shutdown, after the first was done, would be refused like one after a
-    -- failed receive.
+    -- and only one of them may ask for the shutdown, which the runtime refuses twice.
     if ← closed.modifyGet fun c => (c, true) then return
     closedSignal.resolve ()
     -- Stopping the timer drops its promise, and with it the task below holding this
     -- closure, so a stream closed in time keeps nothing alive.
     if let some t := timer then t.stop
-    exclusive do
+    let shutdown? ← exclusive do
       -- A receive still pending holds the socket until the peer sends or closes, which a
       -- peer that has gone away never does.
       try sock.cancelRecv catch _ => pure ()
-      if let some r ← lastRecv.get then
-        if ← IO.hasFinished r then
-          if let some (.error _) := r.get then failed.set true
-      lastRecv.set none
-      -- Only a socket libuv will still shut down: see `failed`.  Either way the
-      -- descriptor is closed once nothing refers to the socket any more, which with the
-      -- stream closed is as soon as its owner lets go of it.
-      -- Not waited for: a shutdown waits behind a send still pending, and a peer that
-      -- stopped reading without going away would keep whoever closed the stream — the
-      -- task serving a connection, and its slot — waiting with it.  The shutdown keeps
-      -- the socket alive until it is done, and the socket is closed after it.
-      if !(← failed.get) then
-        try discard sock.shutdown catch _ => pure ()
+      -- Refused at once on a socket whose receive or send failed (a peer that reset the
+      -- connection): libuv no longer counts it as writable.
+      try some <$> sock.shutdown catch _ => pure none
+    match shutdown? with
+    | none => release
+    | some done =>
+      -- The socket is closed once the shutdown is done, so that what was sent goes out
+      -- ahead of the end of the stream.  Not waited for here: a shutdown waits behind a send
+      -- still pending, and a peer that stopped reading without going away would keep
+      -- whoever closed the stream — the task serving a connection, and its slot — waiting
+      -- with it.  Closing never waits, so this may run on libuv's own loop.
+      let _ ← IO.mapTask (t := done.result?) fun _ => release
   if let some t := timer then
     let fired ← t.next
     -- As in `Proxy.readHead`: the callback may run on libuv's own loop, where closing —
@@ -126,24 +116,13 @@ def ofSocket (sock : Socket) (describe : String) (idleSeconds : Nat := 0) : IO S
   return {
     read := fun max => do
       -- Under the lock, so that `close` either comes first and no receive is started, or
-      -- comes after and finds this one recorded: to cancel it, or to see that it failed.
-      -- `close` sets the flag before it takes the lock.
+      -- comes after and cancels this one.  `close` sets the flag before it takes the lock.
       let started ← exclusive do
         if ← closed.get then return none
-        let received ← try sock.recv? (UInt64.ofNat (max.max 1))
-          catch e => failed.set true; throw e
-        lastRecv.set (some received.result?)
-        return some received.result?
+        return some (← sock.recv? (UInt64.ofNat (max.max 1))).result?
       let some receivedTask := started | ended
       -- `result?`, not `result!`: a receive `close` cancelled is dropped, not resolved.
       let first ← IO.waitAny [receivedTask.map fun r => some (r.getD (Except.ok none)), closedTask]
-      -- One that ended was seen here; only one `close` overtook needs looking at again.
-      -- A failure is recorded before the receive is forgotten, so that `close` sees one or
-      -- the other.
-      if first.isSome then
-        exclusive do
-          if let some (.error _) := first then failed.set true
-          lastRecv.set none
       match first with
       | none => ended
       | some (.error e) => throw e
@@ -152,8 +131,7 @@ def ofSocket (sock : Socket) (describe : String) (idleSeconds : Nat := 0) : IO S
     write := fun b => do
       if b.size == 0 then pure () else
         if ← idled.get then throw (IO.userError idleMessage)
-        try await (← sock.send #[b])
-        catch e => failed.set true; throw e
+        await (← sock.send #[b])
         touch
     close
     describe
@@ -168,11 +146,13 @@ def connect (host : String) (port : UInt16) (idleSeconds : Nat := 0) : IO Stream
   let addrs ← resolve host port
   let mut lastError : Option IO.Error := none
   for addr in addrs do
+    let sock ← Socket.new
     try
-      let sock ← Socket.new
       await (← sock.connect addr)
       return ← ofSocket sock s!"tcp {host}:{port}" idleSeconds
     catch e =>
+      -- Its descriptor back now, not when the runtime lets go of the socket.
+      try sock.close catch _ => pure ()
       lastError := some e
   match lastError with
   | some e => throw e
@@ -233,11 +213,13 @@ def connectChecked (host : String) (port : UInt16) (allow : Std.Net.SocketAddres
     throw (IO.userError s!"`{host}` resolves only to addresses this proxy does not tunnel to")
   let mut lastError : Option IO.Error := none
   for addr in allowed do
+    let sock ← Socket.new
     try
-      let sock ← Socket.new
       await (← sock.connect addr)
       return ← ofSocket sock s!"tcp {host}:{port}" idleSeconds
     catch e =>
+      -- Its descriptor back now, not when the runtime lets go of the socket.
+      try sock.close catch _ => pure ()
       lastError := some e
   match lastError with
   | some e => throw e
