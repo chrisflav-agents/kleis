@@ -368,6 +368,15 @@ cuts short is audited as an upstream failure with that reason.
 idle_timeout_seconds = 900
 ```
 
+Closing a connection waits at most `[limits] close_grace_seconds` (5 by default) for
+what was written to it to go out.  A peer that stops reading without going away used
+to keep the connection's descriptor, and the task writing to it, until it read again
+or the kernel gave up: the graceful shutdown waited behind the stalled write.  Now the
+socket is closed once the grace period is over, and the stalled write fails.  The idle
+timeout closes a connection at once, without waiting for a shutdown, and a write it
+cuts off fails with the idle reason.  Setting `close_grace_seconds = 0` closes every
+connection at once.
+
 ## Licence
 
 Apache 2.0. See [LICENSE](LICENSE).
