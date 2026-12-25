@@ -55,6 +55,7 @@ def main : IO UInt32 := do
   decisionTests
   approvalTests
   tlsTests
+  tlsRefusalTests
   boundsTests
   hardeningTests
   report

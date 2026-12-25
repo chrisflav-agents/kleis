@@ -150,8 +150,9 @@ LEAN_EXPORT lean_obj_res kleis_tls_ctx_size(b_lean_obj_arg ctx_obj, lean_obj_arg
     SSL_CTX *ctx = (SSL_CTX *)lean_get_external_data(ctx_obj);
     X509_STORE *store = SSL_CTX_get_cert_store(ctx);
     if (!store) return lean_io_result_mk_ok(lean_box(0));
-    STACK_OF(X509_OBJECT) *objs = X509_STORE_get0_objects(store);
+    STACK_OF(X509_OBJECT) *objs = X509_STORE_get1_objects(store);
     int n = objs ? sk_X509_OBJECT_num(objs) : 0;
+    sk_X509_OBJECT_pop_free(objs, X509_OBJECT_free);
     return lean_io_result_mk_ok(lean_box(n < 0 ? 0 : (unsigned)n));
 }
 
