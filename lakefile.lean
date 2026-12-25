@@ -11,7 +11,7 @@ package kleis where
 -- DESIGN.md are stated over, and a dependency that moved underneath them would
 -- make those statements about something else.
 require «lean-biscuit» from git
-  "https://github.com/chrisflav/lean-biscuit" @ "82010d795faa1d3e9eaaecefe6c305a8c4d7d39f"
+  "https://github.com/chrisflav/lean-biscuit" @ "a443ec0ef02f5ae2501e65b2f4319367201daaeb"
 
 /-- Compile a C shim under `ffi/` into a static library of the same name. -/
 private def ffiStaticLib (pkg : Package) (name : String) : FetchM (Job System.FilePath) := do
