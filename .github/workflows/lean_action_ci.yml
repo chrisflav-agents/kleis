@@ -18,8 +18,17 @@ jobs:
           # Nothing later in the job pushes with git, so the token need not stay on disk.
           persist-credentials: false
 
+      # lean-action installs elan and builds; the headers need the toolchain, so the action
+      # runs once to set it up without building, and again after them.
+      - uses: leanprover/lean-action@841eaf6e2f0625d0822542fb7d8c2ebde453927c # v1.8.0
+        with:
+          auto-config: false
+          use-github-cache: false
+
+      # The headers of the OpenSSL the toolchain links (see scripts/openssl-headers.sh), not
+      # the runner's libssl-dev.
       - name: Install OpenSSL headers
-        run: sudo apt-get update && sudo apt-get install -y libssl-dev
+        run: ./scripts/openssl-headers.sh
 
       - uses: leanprover/lean-action@841eaf6e2f0625d0822542fb7d8c2ebde453927c # v1.8.0
         with:

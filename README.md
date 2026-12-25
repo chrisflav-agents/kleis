@@ -75,13 +75,21 @@ whose decoder is four lines of Python.
 ## Building
 
 ```sh
+scripts/openssl-headers.sh # once per toolchain: the OpenSSL headers the build compiles against
 lake build          # the library, `kleis` and `kleisd`
-lake test           # 951 checks: crypto vectors, decoders, policy, approvals, TLS
-./scripts/integration.sh   # 50 checks: real git and curl through a daemon
+lake test           # 1700 checks: crypto vectors, decoders, policy, approvals, TLS
+./scripts/integration.sh   # 130 checks: real git and curl through a daemon
 ```
 
-Needs OpenSSL headers (`libssl-dev`) for the TLS shim, and `git`, `curl` and
-`python3` for the integration test.
+The binaries link the static OpenSSL that ships inside the Lean toolchain (4.1.1 with Lean
+v4.37.1), which comes without headers. `scripts/openssl-headers.sh` downloads that same OpenSSL
+release, checks its SHA-256, and installs its headers under `.lake/openssl/include`, where
+`lakefile.lean` picks them up (`KLEIS_OPENSSL_INCLUDE` points elsewhere). It needs `perl`, `make`
+and a C compiler, and refuses to run when the toolchain bundles a release other than the one it
+pins. A distribution's `libssl-dev` is not used: the TLS shim refuses to compile against headers
+older than OpenSSL 4, and to run against a library whose version differs from its headers.
+
+The integration test needs `git`, `curl` and `python3`.
 
 ## Interception
 

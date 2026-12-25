@@ -7,10 +7,11 @@
 # No official Lean image: elan installs exactly the toolchain lean-toolchain pins, as `lake`
 # would locally.
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS build
-# `build-essential` for the `cc` that compiles the C shims under ffi/, `libssl-dev` for the
-# OpenSSL headers the TLS shim includes and the libraries the binaries link.
+# `build-essential` for the `cc` that compiles the C shims under ffi/, and the `make` and
+# `perl` that generate the OpenSSL headers below. No `libssl-dev`: its headers are not those of
+# the OpenSSL the binaries link.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git build-essential libssl-dev \
+      ca-certificates curl git build-essential \
     && rm -rf /var/lib/apt/lists/*
 ENV ELAN_HOME=/root/.elan
 ENV PATH="${ELAN_HOME}/bin:${PATH}"
@@ -35,13 +36,20 @@ RUN set -eu; \
     ./elan-init -y --no-modify-path --default-toolchain none; \
     cd /; rm -rf /tmp/elan
 WORKDIR /src
-COPY lean-toolchain lakefile.lean lake-manifest.json ./
+# The headers of the OpenSSL release the toolchain bundles, at the SHA-256 the script pins, into
+# .lake/openssl/include where lakefile.lean looks: the binaries link the toolchain's static
+# OpenSSL (4.1.1 with Lean v4.37.1), which ships without headers. Its own layer, rebuilt only
+# when the toolchain or the pin changes.
+COPY lean-toolchain ./
+COPY scripts/openssl-headers.sh ./scripts/
+RUN scripts/openssl-headers.sh
+COPY lakefile.lean lake-manifest.json ./
 COPY Kleis.lean Kleisd.lean Main.lean ./
 COPY Kleis ./Kleis
 COPY ffi ./ffi
 # The two executables, not the default target: the test driver has no place in the image.
 # They link the Lean toolchain's own static OpenSSL, so OpenSSL fixes reach the image with a
-# toolchain bump rather than from apt; libssl-dev above is for the shim's headers.
+# toolchain bump rather than from apt.
 RUN lake build kleis kleisd
 
 # ---- Runtime ----
