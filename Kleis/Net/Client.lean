@@ -91,7 +91,11 @@ def openOrigin (clientCtx : Tls.Context) (scheme host : String) (port : UInt16)
   let raw ← match allow with
     | some a => Tcp.connectChecked host port a idleSeconds
     | none => Tcp.connect host port idleSeconds
-  if scheme == "https" then tlsClient clientCtx raw host else pure raw
+  if scheme != "https" then return raw
+  -- A handshake that fails — a certificate that does not verify, an origin that does
+  -- not speak TLS — leaves the connection to whoever opened it, which here is nobody.
+  try tlsClient clientCtx raw host
+  catch e => raw.close; throw e
 
 /-- Where a URL the daemon calls itself points: scheme, authority, host, port and target.
 

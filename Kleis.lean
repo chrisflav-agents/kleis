@@ -54,6 +54,7 @@ import Kleis.Net.Tls
 import Kleis.Net.TlsStream
 import Kleis.Net.ClientHello
 import Kleis.Net.Client
+import Kleis.Net.Descriptors
 import Kleis.Ca.Der
 import Kleis.Ca.X509
 import Kleis.Ca.Mint

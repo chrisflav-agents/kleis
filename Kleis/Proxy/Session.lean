@@ -218,11 +218,17 @@ def tunnelBlind (ctx : Context) (client : Net.Stream) (host : String) (port : Na
       if ctx.config.audit then
         ctx.audit.append { record with outcome := s!"passthrough, upstream failure: {e}" }
       return
-  if ctx.config.audit then ctx.audit.append record
-  client.write (Bytes.ofString "HTTP/1.1 200 Connection established\r\n\r\n")
-  -- A client that sent its first bytes straight after the CONNECT, without waiting
-  -- for the answer, has them relayed rather than lost.
-  if already.size > 0 then origin.write already
+  -- The origin is closed however the tunnel ends: a client gone before the answer or
+  -- its first bytes reached it included.
+  try
+    if ctx.config.audit then ctx.audit.append record
+    client.write (Bytes.ofString "HTTP/1.1 200 Connection established\r\n\r\n")
+    -- A client that sent its first bytes straight after the CONNECT, without waiting
+    -- for the answer, has them relayed rather than lost.
+    if already.size > 0 then origin.write already
+  catch e =>
+    origin.close
+    throw e
   -- Whichever side ends first ends the tunnel.  The bytes are a TLS session
   -- the proxy cannot read, so it cannot tell a half-close from a finished
   -- exchange; and an origin left waiting after its client went away holds a
