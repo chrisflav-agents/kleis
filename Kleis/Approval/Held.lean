@@ -327,7 +327,7 @@ def hiddenChar (c : Char) : Bool :=
 
 /-- A character's code point, as `U+XXXX`. -/
 def codePoint (c : Char) : String :=
-  let hex := (Nat.toDigits 16 c.toNat).asString.toUpper
+  let hex := (String.ofList (Nat.toDigits 16 c.toNat)).toUpper
   "U+" ++ String.ofList (List.replicate (4 - min 4 hex.length) '0') ++ hex
 
 /-- Pieces of text to show: as they are (`false`), or a hidden character to show by its code

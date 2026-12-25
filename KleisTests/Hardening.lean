@@ -284,7 +284,7 @@ def hardeningTests : IO Unit := do
   checkEq "the file is written" (← IO.FS.readFile (dir / "ca.crt")) "certificate"
   checkEq "a symlink at the old temporary name is not followed" (← IO.FS.readFile victim) "untouched"
   let mode ← IO.Process.run { cmd := "stat", args := #["-c", "%a", (dir / "ca.crt").toString] }
-  checkEq "and it is readable by everyone" mode.trim "644"
+  checkEq "and it is readable by everyone" (Str.trim mode) "644"
   IO.FS.removeDirAll dir
 
   group "the approval page shows what cannot be seen"

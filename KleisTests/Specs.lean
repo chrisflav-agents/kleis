@@ -252,7 +252,7 @@ private def repositoryTests : IO Unit := do
   let fetch (t : Biscuit) (repo : String) :=
     spentOn (choose rr t "POST" "github.com" s!"/{repo}.git/git-upload-pack" fetchBody
       (some "application/x-git-upload-pack-request"))
-  let lean := "/leanprover/lean4/releases/download/v4.33.1/lean-4.33.1-linux.tar.zst"
+  let lean := "/leanprover/lean4/releases/download/v4.37.1/lean-4.37.1-linux.tar.zst"
   let anon := some "-"
   checkEq "it compiles to two rejects" (← compiled toolchains).length 2
   checkEq "a fetch the grant allows, before any narrowing"

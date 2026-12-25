@@ -213,9 +213,9 @@ was false and the rest of the verifier accepted. -/
 theorem ok_of_ite_error {ε α : Type} {c : Prop} [Decidable c] {e : ε} {k : Except ε α} {v : α}
     (h : (if c then .error e else k) = .ok v) : ¬ c ∧ k = .ok v := by
   by_cases hc : c
-  · rw [if_pos hc] at h
+  · rw [ite_eq_left hc] at h
     cases h
-  · rw [if_neg hc] at h
+  · rw [ite_eq_right hc] at h
     exact ⟨hc, h⟩
 
 /-- **Assertion soundness** (pyle DESIGN.md §9.1): `verifyAssertion` accepts only
