@@ -17,7 +17,7 @@ GET  /.kleis/v1/ca        any valid token: the interception CA, PEM
 POST /.kleis/v1/tokens    an issuer's credential: mint a token
 POST /.kleis/v1/derive    an issuer's credential: make a task token from a spec or a token
 POST /.kleis/v1/revoke    an issuer's credential: revoke a token it minted or derived
-                          (`"compromised": true` and/or a `"reason"`: as compromised)
+                          (`"compromised": true`, with an optional `"reason"`: as compromised)
 GET  /.kleis/v1/setup     any valid token: what a sandbox needs to use it
 GET  /.kleis/v1/card      any valid token: what it lets its bearer do, in prose
 GET  /.kleis/v1/approvals[/<id>]   any valid token: its own requests held for approval
@@ -60,8 +60,8 @@ the same step.  An orchestrator revokes a job's token when the job ends, and a
 token that went on working until the next reload would make that a formality.
 
 A revocation is for rotation unless it says otherwise: what the token held for approval goes on
-waiting while another token of its identity is valid.  Sent with `"compromised": true` (and a
-`"reason"`, or with the reason alone) it is a revocation as compromised
+waiting while another token of its identity is valid.  Sent with `"compromised": true` (and
+optionally a `"reason"`; a `"reason"` alone is refused with 400) it is a revocation as compromised
 (`Token.revokeCompromised`), and what the token held is withdrawn with the reason.
 -/
 
@@ -244,7 +244,7 @@ private def setupFor (ctx : Context) (token : Biscuit) : IO (Except (Nat × Stri
       ("card", .str card)])
 
 /-- `POST /.kleis/v1/revoke`. -/
-private def revokeFor (ctx : Context) (issuer : Issuer) (body : Json) :
+def revokeFor (ctx : Context) (issuer : Issuer) (body : Json) :
     IO (Except (Nat × String) Json) := do
   let some needle := body.str? "revocation_id"
     | return .error (400, "name the token by one of its `revocation_id`s")

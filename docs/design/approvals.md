@@ -316,7 +316,13 @@ on `POST /.kleis/v1/revoke`.  Its revocation ids are listed, with the reason, in
 it, or any attenuation of it, since the list is checked against every block's id — is withdrawn
 with `this request's token has been revoked as compromised: <reason>`, whichever other token of
 its identity is valid.  One already approved and being decided again is not sent, with the same
-reason.  The daemon watches `$data/compromised` as it watches the revocation list, so a token
+reason.  A `"reason"` without `"compromised": true` is refused with 400, not taken for a
+compromise.  Revoked as compromised again with another reason, the reasons are kept together in
+the order given, joined with `; `: the same reason is kept once, the placeholder
+`revoked as compromised` (no reason given) is replaced by a real one, and the whole is cut at
+1000 characters.  Before a request is sent the revocation list is read again, after the decision
+and the credential, and a token revoked as compromised (or otherwise dead) in the meantime stops
+it; a list that cannot be read fails the request rather than sending it.  The daemon watches `$data/compromised` as it watches the revocation list, so a token
 revoked for rotation and found compromised later may be revoked again as compromised and what it
 left waiting is withdrawn then.  Use it whenever the token may have been in other hands — a lost
 laptop, a token in a log or a screenshot, a job that ran code it should not have; the other

@@ -53,30 +53,45 @@ def Revocations.compromisedWhy? (r : Revocations) (ids : List String) : Option S
 private def listLines (text : String) : List String :=
   ((text.splitOn "\n").map Str.trim).filter fun l => !l.isEmpty && !l.startsWith "#"
 
-/-- Two reasons for one revocation, as one: the later is appended to the earlier, unless it is
-empty or already part of it. -/
-private def joinReasons (first later : String) : String :=
-  if later.isEmpty || (first.splitOn "; ").contains later then first
-  else if first.isEmpty then later
-  else s!"{first}; {later}"
+/-- The reason kept when none was given. -/
+def defaultCompromiseReason : String := "revoked as compromised"
+
+/-- The longest a joined reason is kept. -/
+def maxJoinedReason : Nat := 1000
+
+/-- The reasons one revocation was given, as one: in the order given, each once, joined with
+`; `.  The placeholder (`defaultCompromiseReason`) is no reason, and is dropped when a real one
+is given.  At most `maxJoinedReason` characters. -/
+private def joinReasons (reasons : Array String) : String :=
+  let real := reasons.filter (· != defaultCompromiseReason)
+  let kept := (if real.isEmpty then reasons else real).foldl (init := #[]) fun acc r =>
+    if r.isEmpty || acc.contains r then acc else acc.push r
+  String.ofList (("; ".intercalate kept.toList).toList.take maxJoinedReason)
+
+/-- The lines of the compromised list, as `(id, reason)`: `<id>\t<reason>`, one per line; an id
+with no reason was revoked as compromised all the same. -/
+private def compromisedLines : IO (Array (String × String)) := do
+  match ← Store.read? (← Dirs.compromised) with
+  | none => return #[]
+  | some text =>
+    return (listLines text).toArray.map fun l =>
+      match l.splitOn "\t" with
+      | id :: rest => (Str.trim id, Str.trim ("\t".intercalate rest))
+      | [] => (l, "")
 
 /-- Read the revocation list. -/
 def loadRevocations : IO Revocations := do
   let ids := match ← Store.read? (← Dirs.revocations) with
     | none => []
     | some text => listLines text
-  -- `<id>\t<reason>`, one per line; an id with no reason was revoked as compromised all the same.
   -- An id listed on several lines (revoked as compromised again, with another reason) is one
   -- entry, its reasons joined in the order they were given.
-  let compromised := match ← Store.read? (← Dirs.compromised) with
-    | none => []
-    | some text => (listLines text).foldl (init := []) fun acc l =>
-      let (id, why) := match l.splitOn "\t" with
-        | id :: rest => (Str.trim id, Str.trim ("\t".intercalate rest))
-        | [] => (l, "")
-      if acc.any (·.1 == id) then
-        acc.map fun (i, w) => if i == id then (i, joinReasons w why) else (i, w)
-      else acc ++ [(id, why)]
+  let (order, reasons) := (← compromisedLines).foldl
+    (init := (#[], ({} : Std.HashMap String (Array String)))) fun (order, m) (id, why) =>
+      match m[id]? with
+      | some rs => (order, m.insert id (rs.push why))
+      | none => (order.push id, m.insert id #[why])
+  let compromised := order.toList.map fun id => (id, joinReasons (reasons.getD id #[]))
   return { ids, compromised }
 
 /-- Revoke every identifier of a token, by its recorded identifiers. -/
@@ -91,7 +106,7 @@ def revoke (ids : List String) : IO Unit := do
 and `revoked as compromised` if none was given. -/
 def compromiseReason (reason : String) : String :=
   let r := Str.trim (String.map (fun c => if c.toNat < 32 || c.toNat == 127 then ' ' else c) reason)
-  if r.isEmpty then "revoked as compromised" else String.ofList (r.toList.take 200)
+  if r.isEmpty then defaultCompromiseReason else String.ofList (r.toList.take 200)
 
 /-- Revoke a token as compromised: revoke it (`revoke`), and list its identifiers, with the reason,
 as compromised.  What the token held for approval is then withdrawn with the reason, even while
@@ -103,11 +118,12 @@ ones already given (read back joined with `; `) rather than dropped; the same re
 kept once. -/
 def revokeCompromised (ids : List String) (reason : String) : IO Unit := do
   let path ← Dirs.compromised
-  let existing ← loadRevocations
+  let lines ← compromisedLines
   let reason := compromiseReason reason
   for id in ids do
-    let known := existing.compromised.find? (·.1 == id)
-    if known.isNone || known.any fun (_, r) => joinReasons r reason != r then
+    -- Not written again if this reason was given already, or if none was given and it is listed.
+    let listed := lines.filter (·.1 == id)
+    if listed.isEmpty || (reason != defaultCompromiseReason && !listed.any (·.2 == reason)) then
       Store.appendLine path s!"{id}\t{reason}"
   revoke ids
 

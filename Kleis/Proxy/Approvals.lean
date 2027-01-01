@@ -200,6 +200,32 @@ private def finish (ctx : Context) (h : Approval.Held) (status : Approval.Status
   | some (.ok h') => return h'
   | _ => return { h with status, result := some result }
 
+/-- The revocation list as it is on disk now, merged into the daemon's copy; a list that cannot
+be read is an error, not an empty list. -/
+def reloadRevocations (ctx : Context) : IO (Except String Token.Revocations) := do
+  try
+    ctx.revocations.modify (← Token.loadRevocations).merge
+    return .ok (← ctx.revocations.get)
+  catch e => return .error s!"the revocation list could not be read: {e}"
+
+/-- Why an approved request must not be sent after all, read from the revocation list as it is
+now: its token was revoked as compromised, or (`revoked` and `decidedAt` being what it was decided
+against) is dead since, or the identity it is decided as has no valid token left.  A list that
+cannot be read is a reason too. -/
+def lastCheck (ctx : Context) (h : Approval.Held) (revoked : List String) (decidedAt : Nat) :
+    IO (Option String) := do
+  match ← reloadRevocations ctx with
+  | .error e => return some e
+  | .ok last =>
+    if let some why := h.meta.compromisedWhy? last.compromised then return some why
+    let later ← Store.now
+    match h.meta.ownTokenDead? revoked decidedAt, h.identity with
+    | none, _ => return h.meta.ownTokenDead? last.ids later last.compromised
+    | some why, some identity =>
+      return if (← Token.liveRecordOf? identity last.ids later).isNone
+        then some (Approval.identityGone why) else none
+    | some why, none => return some why
+
 /-- Send an approved request: decide it again, release it on the tap, attach the credential,
 send it, keep the answer.  `h` is the record as `approved` left it. -/
 def execute (ctx : Context) (h : Approval.Held) (confirmed : Approval.Confirmed) :
@@ -212,8 +238,10 @@ def execute (ctx : Context) (h : Approval.Held) (confirmed : Approval.Confirmed)
     | .error e => return ← failWith s!"the token no longer verifies: {e}"
   -- Read from disk now, not taken from the daemon's copy, which a revocation made with the command
   -- line reaches only at the next reload: one made since the request was approved still stops it.
-  ctx.revocations.modify (← Token.loadRevocations).merge
-  let revocations ← ctx.revocations.get
+  -- A list that cannot be read is not taken for an empty one: nothing is sent.
+  let revocations ← match ← reloadRevocations ctx with
+    | .ok r => pure r
+    | .error e => return ← failWith e
   let revoked := revocations.ids
   -- Revoked as compromised — the token, or the one it was attenuated from — and it is not sent,
   -- whichever token of its identity is valid: whoever holds it is not known to be whoever the
@@ -257,6 +285,9 @@ def execute (ctx : Context) (h : Approval.Held) (confirmed : Approval.Confirmed)
       | none, none => return ← failWith s!"decided again, it is refused: {choice.reason}"
     let (outgoing, spent) ← try attachCredential ctx manifest choice.grant h.request authorized
       catch e => return ← failWith s!"the credential could not be obtained: {e}"
+    -- Deciding again and getting the credential can take seconds: what was revoked meanwhile
+    -- still stops the request, just before it is sent.
+    if let some why ← lastCheck ctx h revoked now then return ← failWith why
     let result ← try sendStored ctx outgoing
       catch e => pure { error := some s!"the origin could not be reached: {e}" }
     if let some s := result.status then

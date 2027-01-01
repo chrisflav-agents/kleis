@@ -479,10 +479,10 @@ def redecidedTests (ctx : Proxy.Context) (key : Key) (port : Nat) (seen : IO.Ref
 /-- A token for the local grant, issued and recorded as the daemon records what it mints
 (`Token.recordIssued`, with the token's identity), so that the identity is known to have a valid
 token while this one is. -/
-private def recordedToken (bearer : String) (issued : Nat) (lifetime : Nat := 3600) :
-    IO Biscuit := do
+private def recordedToken (bearer : String) (issued : Nat) (lifetime : Nat := 3600)
+    (issuedBy : Option String := none) : IO Biscuit := do
   let (t, r) ← IO.ofExcept (Token.issue (fixedKey 7)
-    { grants := ["local"], bearer, lifetime } issued (← Store.randomBytes 32 >>= fun b =>
+    { grants := ["local"], bearer, lifetime, issuedBy } issued (← Store.randomBytes 32 >>= fun b =>
       IO.ofExcept ((PrivateKey.ofBytes .ed25519 b).mapError (·.toString))))
   Token.recordIssued { r with identity := Token.ownIdentity? t }
   return t
@@ -853,6 +853,51 @@ def compromiseTests (ctx : Proxy.Context) (key : Key) (port : Nat) (seen : IO.Re
   Token.revokeCompromised (idsOf twice) "second"
   checkEq "a later reason is added to the first, once" ((← Token.loadRevocations).compromisedWhy? (idsOf twice))
     (some "first; second")
+
+  -- A reason containing `; ` is one reason: given again, it is kept once.
+  let semi ← recordedToken s!"comp-semi-{run}" now
+  Token.revokeCompromised (idsOf semi) "a; b"
+  Token.revokeCompromised (idsOf semi) "a; b"
+  checkEq "a reason with `; ` is kept once" ((← Token.loadRevocations).compromisedWhy? (idsOf semi))
+    (some "a; b")
+  -- The placeholder gives way to a real reason, and the whole is bounded.
+  let holder ← recordedToken s!"comp-holder-{run}" now
+  Token.revokeCompromised (idsOf holder) ""
+  Token.revokeCompromised (idsOf holder) "real"
+  checkEq "the placeholder is replaced by a real reason" ((← Token.loadRevocations).compromisedWhy? (idsOf holder))
+    (some "real")
+  let long ← recordedToken s!"comp-long-{run}" now
+  for i in [0:20] do
+    Token.revokeCompromised (idsOf long) (String.ofList (List.replicate 150 (Char.ofNat (97 + i))))
+  checkEq "joined reasons are cut" (((← Token.loadRevocations).compromisedWhy? (idsOf long)).map String.length)
+    (some 1000)
+
+  -- Revoked as compromised after the request was decided again and before it is sent: not sent.
+  let late ← recordedToken s!"comp-{run}" (now + 5)
+  let some idL := approvalIdOf (← through ctx late port "/send" "{\"to\": [\"comp-l@example.org\"]}")
+    | check "a request to revoke late is held" false
+  let some hl ← Approval.load? idL | check "stored" false
+  checkEq "still sendable" (← Proxy.lastCheck ctx hl (← ctx.revocations.get).ids (← Store.now)) none
+  Token.revokeCompromised (idsOf late) "late"
+  checkEq "revoked just before the send, it is not sent"
+    (← Proxy.lastCheck ctx hl (← ctx.revocations.get).ids (← Store.now))
+    (some (Approval.tokenCompromised "late"))
+  checkEq "and nothing went out" (← sentTo "comp-l@example.org") 0
+  ctx.revocations.set { ids := [] }
+
+  -- The admin endpoint: a reason alone is not a compromise.
+  let issuer : Issuer := { name := "adm", grants := ["*"], facts := [], maxTtl := 3600 }
+  let adminTok ← recordedToken s!"comp-adm-{run}" now (issuedBy := some "adm")
+  let adminId := (idsOf adminTok).headD ""
+  let reasonOnly ← Proxy.revokeFor ctx issuer
+    (Json.obj [("revocation_id", Json.str adminId), ("reason", Json.str "stolen")])
+  check "a reason without `compromised` is a 400" (match reasonOnly with | .error (400, _) => true | _ => false)
+  checkEq "and revokes nothing" ((← Token.loadRevocations).ids.contains adminId) false
+  let withFlag ← Proxy.revokeFor ctx issuer
+    (Json.obj [("revocation_id", Json.str adminId), ("compromised", .bool true), ("reason", Json.str "stolen")])
+  check "with `compromised` it is accepted" (match withFlag with | .ok _ => true | _ => false)
+  checkEq "and listed with the reason" ((← Token.loadRevocations).compromisedWhy? [adminId]) (some "stolen")
+  ctx.revocations.set { ids := [] }
 
   -- On disk: the list of tokens revoked as compromised, read back with the revocation list.
   let diskToken ← recordedToken s!"comp-disk-{run}" now
