@@ -192,17 +192,17 @@ structure Rendered where
   /-- The record's file. -/
   record : Bytes
   /-- Its metadata's file. -/
-  meta : Bytes
+  metadata : Bytes
 
 /-- Render a record's files. -/
 def Rendered.of (h : Held) : Rendered :=
   { id := h.id, record := Bytes.ofString (Json.render h.toJson)
-    meta := Bytes.ofString (Json.render h.meta.toJson) }
+    metadata := Bytes.ofString (Json.render h.meta.toJson) }
 
 /-- Write a rendered record. -/
 def Rendered.save (r : Rendered) : IO Unit := do
   Store.writeSecret (← fileOf r.id) r.record
-  Store.writeSecret (← metaFileOf r.id) r.meta
+  Store.writeSecret (← metaFileOf r.id) r.metadata
 
 /-- Write a record. -/
 def save (h : Held) : IO Unit := (Rendered.of h).save

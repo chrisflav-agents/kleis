@@ -29,6 +29,35 @@ def utilTests : IO Unit := do
   checkEq "decode round trip"
     ((Kleis.Base64.decode? (Kleis.Base64.encode (Bytes.ofString "hi?"))).map Kleis.Bytes.toStringLossy)
     (some "hi?")
+  -- RFC 4648 §10: every amount of padding.
+  for (plain, coded) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"),
+      ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")] do
+    checkEq s!"encode {plain.quote}" (Kleis.Base64.encode (Bytes.ofString plain)) coded
+    checkEq s!"decode {coded.quote}" ((Kleis.Base64.decode? coded).map Kleis.Bytes.toStringLossy)
+      (some plain)
+  checkEq "decode without padding" ((Kleis.Base64.decode? "Zm9vYg").map Kleis.Bytes.toStringLossy)
+    (some "foob")
+  checkEq "decode across whitespace"
+    ((Kleis.Base64.decode? "Zm9v\r\nYm Fy\n").map Kleis.Bytes.toStringLossy) (some "foobar")
+  for bad in ["Zm9v!", "Z", "Zm9vY", "Zm9v\tYmFy", "Zm9é", "Zm-_"] do
+    check s!"{bad.quote} is not base64" (Kleis.Base64.decode? bad).isNone
+  let every := ByteArray.mk ((List.range 256).map UInt8.ofNat).toArray
+  check "every byte round trips" ((Kleis.Base64.decode? (Kleis.Base64.encode every)) == some every)
+  for n in [0:7] do
+    let b := every.extract 250 (250 + n)
+    check s!"{n} bytes round trip" ((Kleis.Base64.decode? (Kleis.Base64.encode b)) == some b)
+    check s!"{n} bytes round trip as base64url"
+      ((Kleis.Base64.decodeUrl? (Kleis.Base64.encodeUrl b)) == some b)
+  checkEq "base64url uses - and _, unpadded" (Kleis.Base64.encodeUrl (ByteArray.mk #[0xfb, 0xff]))
+    "-_8"
+  checkEq "the standard alphabet + and /, padded" (Kleis.Base64.encode (ByteArray.mk #[0xfb, 0xff]))
+    "+/8="
+  check "base64url refuses + and /" (Kleis.Base64.decodeUrl? "+/8").isNone
+  -- The size is read at run time, so that the compiler cannot do the work instead.
+  let big := ByteArray.mk ((Array.range (8 * 1024 * 1024 + (← IO.monoNanosNow) % 2)).map
+    fun i => UInt8.ofNat (i * 7 + i / 256))
+  checkTimed "8 MiB are encoded and decoded back in time" 2000 do
+    IO.lazyPure fun _ => Kleis.Base64.decode? (Kleis.Base64.encode big) == some big
 
   group "json"
   match Json.parse "{\"a\": [1, 2, {\"b\": null}], \"c\": true}" with
@@ -41,6 +70,10 @@ def utilTests : IO Unit := do
     ((Json.parse (Json.render (.str "a\"b\nc"))).toOption.bind Json.asString?)
     (some "a\"b\nc")
   check "trailing input is refused" (Json.parse "{} x").toOption.isNone
+  let long := String.ofList (List.replicate (8 * 1024 * 1024) 'a') ++ "\"\\\n\u0001é"
+  checkTimed "a string of 8 MiB is rendered and read back in time" 2000 do
+    IO.lazyPure fun _ => (Json.parse (Json.render (.obj [("a", .num "1"), ("s", .str long)]))).toOption.bind
+      (·.str? "s") == some long
   check "an unterminated object is refused" (Json.parse "{\"a\": 1").toOption.isNone
 
   group "toml"

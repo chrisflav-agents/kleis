@@ -20,11 +20,11 @@ def alphabet : String := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01
 private def urlAlphabet : String :=
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
-/-- Encode in `alphabet`'s characters, `=` padded if `pad`.  One pass, pushing onto the
+/-- Encode in `alphabet`'s characters, `=` padded if `pad`.  One pass, pushing bytes onto the
 output: a held request's body goes through here, and it can be megabytes. -/
 private def encodeWith (alphabet : String) (pad : Bool) (b : Bytes) : String := Id.run do
-  let chars := alphabet.toList.toArray
-  let mut out := ""
+  let chars := alphabet.toUTF8
+  let mut out := ByteArray.emptyWithCapacity ((b.size + 2) / 3 * 4)
   for i in [0:b.size:3] do
     let has1 := i + 1 < b.size
     let has2 := i + 2 < b.size
@@ -35,26 +35,29 @@ private def encodeWith (alphabet : String) (pad : Bool) (b : Bytes) : String := 
     out := out.push chars[n / 262144]!
     out := out.push chars[(n / 4096) % 64]!
     if has1 then out := out.push chars[(n / 64) % 64]!
-    else if pad then out := out.push '='
+    else if pad then out := out.push '='.toUInt8
     if has2 then out := out.push chars[n % 64]!
-    else if pad then out := out.push '='
-  return out
+    else if pad then out := out.push '='.toUInt8
+  -- The alphabet and `=` are ASCII.
+  return String.fromUTF8! out
 
 /-- Encode, with `=` padding. -/
 def encode (b : Bytes) : String := encodeWith alphabet true b
 
-/-- The value of one alphabet character, given as its byte. -/
-private def valueOf? (c : UInt8) : Option Nat :=
-  let c := c.toNat
-  if 'A'.toNat ≤ c && c ≤ 'Z'.toNat then some (c - 'A'.toNat)
-  else if 'a'.toNat ≤ c && c ≤ 'z'.toNat then some (c - 'a'.toNat + 26)
-  else if '0'.toNat ≤ c && c ≤ '9'.toNat then some (c - '0'.toNat + 52)
-  else if c == '+'.toNat then some 62
-  else if c == '/'.toNat then some 63
-  else none
-
 /-- Encode as base64url without padding, as a JSON Web Token wants. -/
 def encodeUrl (b : Bytes) : String := encodeWith urlAlphabet false b
+
+/-- What decoding makes of each byte: its value for one of the alphabet, `skip` for `=`,
+newlines and spaces, `invalid` for anything else. -/
+private def skip : UInt8 := 64
+private def invalid : UInt8 := 255
+private def values : ByteArray := Id.run do
+  let mut t := ByteArray.mk (Array.replicate 256 invalid)
+  for i in [0:64] do
+    t := t.set! (alphabet.toUTF8[i]!).toNat (UInt8.ofNat i)
+  for c in ['=', '\n', '\r', ' '] do
+    t := t.set! c.toNat skip
+  return t
 
 /-- Decode, tolerating missing padding and whitespace.  `=`, newlines and spaces are skipped
 wherever they are; any other character outside the alphabet, or a single character left over
@@ -63,30 +66,27 @@ def decode? (s : String) : Option Bytes := Id.run do
   -- Every character of the alphabet is one byte of UTF-8, and every byte of a longer
   -- character is outside it, so reading the bytes refuses what reading characters would.
   let src := s.toUTF8
+  let table := values
   let mut out := ByteArray.emptyWithCapacity (src.size / 4 * 3 + 3)
   -- The digits read since the last whole group, and how many.
-  let mut group := 0
+  let mut group : UInt32 := 0
   let mut n := 0
   for i in [0:src.size] do
-    let c := src[i]!
-    if c == '='.toNat.toUInt8 || c == '\n'.toNat.toUInt8 || c == '\r'.toNat.toUInt8 ||
-        c == ' '.toNat.toUInt8 then
-      continue
-    match valueOf? c with
-    | none => return none
-    | some v =>
-      group := group * 64 + v
-      n := n + 1
-      if n == 4 then
-        out := out.push (UInt8.ofNat (group / 65536))
-        out := out.push (UInt8.ofNat ((group / 256) % 256))
-        out := out.push (UInt8.ofNat (group % 256))
-        group := 0
-        n := 0
+    let v := table[(src[i]!).toNat]!
+    if v == skip then continue
+    if v == invalid then return none
+    group := group * 64 + v.toUInt32
+    n := n + 1
+    if n == 4 then
+      out := out.push (group >>> 16).toUInt8
+      out := out.push (group >>> 8).toUInt8
+      out := out.push group.toUInt8
+      group := 0
+      n := 0
   match n with
   | 0 => return some out
-  | 2 => return some (out.push (UInt8.ofNat (group / 16)))
-  | 3 => return some ((out.push (UInt8.ofNat (group / 1024))).push (UInt8.ofNat ((group / 4) % 256)))
+  | 2 => return some (out.push (group >>> 4).toUInt8)
+  | 3 => return some ((out.push (group >>> 10).toUInt8).push (group >>> 2).toUInt8)
   | _ => return none
 
 /-- Decode base64url, as WebAuthn and JSON Web Tokens write it: `-` and `_` for `+` and `/`,

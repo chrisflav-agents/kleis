@@ -231,6 +231,36 @@ private def issuedToken (bearer : String) (issued : Nat) (lifetime : Nat := 3600
     { grants := ["local"], bearer, lifetime, issuedBy } issued (fixedKey 9))
   return t
 
+/-- A request with a body of megabytes is held, read back and changed without any step taking
+time that grows faster than the body: the record is written under the lock every other held
+request waits on. -/
+def largeHoldTests (req : Model.Request) : IO Unit := do
+  group "approvals: a body of megabytes"
+  let now ← Store.now
+  -- The size is read at run time, so that the compiler cannot do the work instead.
+  let body := ByteArray.mk ((Array.range (8 * 1024 * 1024 + (← IO.monoNanosNow) % 2)).map
+    fun i => UInt8.ofNat (i * 13 + i / 256))
+  let held : Approval.Held := { (default : Approval.Held) with
+    created := now, expires := now + 3600, status := .pending, revocationIds := [← Approval.freshId]
+    request := { req with bodyPrefix := body, bodySize := some body.size } }
+  let forget (id : String) : IO Unit := do
+    try IO.FS.removeFile (← Approval.fileOf id) catch _ => pure ()
+    try IO.FS.removeFile (← Approval.metaFileOf id) catch _ => pure ()
+  checkTimed "a request with a body of 8 MiB is held and read back in time" 1000 do
+    let id ← Approval.freshId
+    let ok ← Approval.createWithin { held with id } now 1000
+    let back ← Approval.load? id
+    forget id
+    return ok && (back.map (·.request.bodyPrefix)) == some body
+  checkTimed "and changed in time" 2000 do
+    let id ← Approval.freshId
+    Approval.create { held with id }
+    let changed ← Approval.transition id fun h => .ok { h with status := .denied }
+    let back ← Approval.load? id
+    forget id
+    return (match changed with | some (.ok h) => h.status == .denied | _ => false) &&
+      (back.map fun h => (h.status, h.request.bodyPrefix)) == some (.denied, body)
+
 /-- A token's identity and expiry, read from the token itself. -/
 def tokenIdentityTests : IO Unit := do
   group "approvals: a token's identity and expiry"
@@ -893,6 +923,7 @@ spec plain
 
   approvalReturnTests plain
   tokenIdentityTests
+  largeHoldTests plainReq
 
   group "approvals: held, approved, sent exactly once"
   let (port, seen, originTask) ← startOrigin
