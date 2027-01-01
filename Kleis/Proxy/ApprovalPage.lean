@@ -140,9 +140,35 @@ def summaryRow (l : Approval.Line) : String :=
   s!"<tr{if l.warning then " class=\"warn\"" else ""}><th>{visibleHtml l.label false}</th>\
     <td>{entries}</td></tr>"
 
-/-- The page an approver opens for a held request. -/
+/-- The token that made a held request, as its page shows it (`Proxy.askingTokenOf`). -/
+structure AskingToken where
+  /-- The revocation id it is listed under (`kleis token list`), or, with no record of it, its
+  last revocation id. -/
+  id : String
+  /-- When it was issued, from its record; `none` without one. -/
+  issued : Option Nat := none
+  /-- Why it no longer works (`Approval.Meta.ownTokenDead?`), if it does not. -/
+  dead : Option String := none
+  deriving Inhabited
+
+/-- How the token that made a request is shown: which it is, when it was issued, and whether it
+still works. -/
+def AskingToken.describe (t : AskingToken) : String :=
+  let issued := match t.issued with
+    | some at_ => s!", issued {showTime at_}"
+    | none => " (no issue record)"
+  let state := match t.dead with
+    | some why => s!"; no longer valid: {why}"
+    | none => ""
+  s!"{t.id}{issued}{state}"
+
+/-- The page an approver opens for a held request.  `asker` is the token that made it
+(`Proxy.askingTokenOf`): shown among the details, and, for a pending request bound to its
+identity whose token is revoked or expired, said above the buttons — approved, the request is
+decided as the identity's current token would decide it. -/
 def approvalPageHtml (config : Config) (h : Approval.Held) (approvers : List Approval.Approver)
-    (nonce : String) (returnTo : Option String := none) : String :=
+    (nonce : String) (returnTo : Option String := none) (asker : Option AskingToken := none) :
+    String :=
   let lines := h.summary
   let summary := String.join (lines.map summaryRow)
   let warnings :=
@@ -163,6 +189,7 @@ def approvalPageHtml (config : Config) (h : Approval.Held) (approvers : List App
       (match h.decidedBy, h.decidedAt with
         | some who, some at_ => [("decided", s!"{who}, {showTime at_}")]
         | _, _ => []) ++
+      (asker.map fun t => ("token", t.describe)).toList ++
       (match h.result with
         | some r => [("result", (match r.status with
             | some s => s!"the origin answered {s}" | none => "not sent") ++
@@ -170,6 +197,15 @@ def approvalPageHtml (config : Config) (h : Approval.Held) (approvers : List App
         | none => [])
     |>.map fun (l, v) => s!"<tr><th>{htmlEscape l}</th><td>{htmlEscape v}</td></tr>")
   let pending := h.status == .pending
+  -- Pending with its token dead is a request bound to an identity that still has a valid token:
+  -- any other is withdrawn before it is shown (`Proxy.current`).
+  let rotated := match pending, h.identity, asker.bind (·.dead) with
+    | true, some _, some why =>
+      s!"<p class=\"warn\"><strong>The token that made this request is no longer valid</strong> \
+        ({htmlEscape why}). Approved, the request is decided as the current token of the same \
+        identity — the same bearer, grants and facts — would decide it, under the grant as it is \
+        now, and it is not sent if that refuses it.</p>"
+    | _, _, _ => ""
   let digest := (Bytes.ofHex? h.digest).getD ByteArray.empty
   let data : Json := .obj [
     ("id", .str h.id), ("rpId", .str config.approvalRpId),
@@ -201,7 +237,7 @@ def approvalPageHtml (config : Config) (h : Approval.Held) (approvers : List App
   let body := s!"<h1>Approve this request?</h1>\n\
     <p>An agent's request was held by the grant <strong>{htmlEscape h.grant}</strong> until a person \
     approves it. It has not been sent.</p>\n\
-    {String.join warnings}<table>{summary}</table>\n{actions}\n{back}\n<h2>Details</h2>\n<table class=\"meta\">{details}</table>\n\
+    {String.join warnings}<table>{summary}</table>\n{rotated}{actions}\n{back}\n<h2>Details</h2>\n<table class=\"meta\">{details}</table>\n\
     <script type=\"application/json\" id=\"data\">{scriptJson data}</script>"
   htmlPage nonce s!"kleis: approve {h.request.method} {h.request.authority}{h.request.path}?" body
     (if pending && !approvers.isEmpty then approvalScript else "")

@@ -210,14 +210,21 @@ def execute (ctx : Context) (h : Approval.Held) (confirmed : Approval.Confirmed)
   let token ← match Token.parse h.token ctx.rootPublic with
     | .ok t => pure t
     | .error e => return ← failWith s!"the token no longer verifies: {e}"
-  let revoked := (← ctx.revocations.get).ids
+  let revocations ← ctx.revocations.get
+  let revoked := revocations.ids
+  -- Revoked as compromised — the token, or the one it was attenuated from — and it is not sent,
+  -- whichever token of its identity is valid: whoever holds it is not known to be whoever the
+  -- identity stands for.
+  if let some why := h.meta.compromisedWhy? revocations.compromised then
+    return ← failWith why
   -- Who the request is decided again as.  While the token that held it is valid, that token.
   -- Once it is revoked or expired, a request bound to its identity is decided as the identity's
   -- current token would decide it: the same authority block — facts, grants, rules, checks —
-  -- less the old token's expiry, with the old token's revocation set aside because a valid token
-  -- of the identity was found against the revocations in force now, and with what that token
-  -- remembered.  A token of another identity never speaks for it: the identity is the digest of
-  -- exactly that authority block.  No valid token of the identity, and it is not sent.
+  -- less the old token's expiry, against the revocations in force now less the old token's own
+  -- (the one this is in place of: a valid token of the identity was found against them all),
+  -- and with what that token remembered.  A token of another identity never speaks for it: the
+  -- identity is the digest of exactly that authority block.  No valid token of the identity,
+  -- and it is not sent.
   let (speaker, revokedNow, memoryKey) ←
     match h.meta.ownTokenDead? revoked now, h.identity with
     | some why, some identity =>
@@ -225,7 +232,10 @@ def execute (ctx : Context) (h : Approval.Held) (confirmed : Approval.Confirmed)
         return ← failWith "the stored token is not of the identity the request is bound to"
       match ← Token.liveRecordOf? identity revoked now with
       | none => return ← failWith (Approval.identityGone why)
-      | some current => pure (Token.withoutExpiry token, [], current.revocationIds.headD "")
+      | some current =>
+        let own := (Biscuit.revocationIdentifiers token).map Bytes.toHex
+        pure (Token.withoutExpiry token, revoked.filter (!own.contains ·),
+          current.revocationIds.headD "")
     | _, _ => pure (token, revoked, Memory.keyOf token)
   match ← redecide ctx h speaker now revokedNow memoryKey with
   | .error e => failWith e
@@ -487,6 +497,22 @@ def withReturn (returnTo : Option String) (id : String) (answer : Json) : Json :
     .obj (fields ++ [("return_to", .str (ReturnUrl.withOutcome url id status))])
   | _, _, _ => answer
 
+/-- The token that made a held request, for its page: the record it was issued with — filed
+under its last revocation id for a task token made by `/.kleis/v1/derive`, else under the
+first — and whether it still works. -/
+def askingTokenOf (ctx : Context) (h : Approval.Held) (now : Nat) : IO AskingToken := do
+  let revocations ← ctx.revocations.get
+  let mut record : Option Token.IssuedRecord := none
+  for id in (h.revocationIds.getLast?.toList ++ h.revocationIds.head?.toList).eraseDups do
+    if record.isNone then
+      record ← Token.recordFiledUnder? id
+  return {
+    id := match record with
+      | some r => r.revocationIds.headD ""
+      | none => h.revocationIds.getLast?.getD ""
+    issued := record.map (·.issued)
+    dead := h.meta.ownTokenDead? revocations.ids now revocations.compromised }
+
 /-- Is this request for the approver's side? -/
 def isApprovalUiTarget (target : String) : Bool :=
   let path := Str.pathOnly target
@@ -518,7 +544,8 @@ def handleApprovalUi (ctx : Context) (client : Net.Stream) (wire : Http.Request)
       | none => page 404 (notFoundPage nonce returnTo)
       | some h =>
         let approvers ← Approval.loadApprovers
-        page 200 (approvalPageHtml ctx.config h approvers nonce returnTo)
+        let asker ← askingTokenOf ctx h (← Store.now)
+        page 200 (approvalPageHtml ctx.config h approvers nonce returnTo (some asker))
     | "POST" =>
       match ← readJsonBody client wire rest with
       | .error e => pageJson client 400 (.obj [("error", .str e)])

@@ -69,5 +69,9 @@ def issued : IO System.FilePath := do return (← data) / "issued"
 /-- The revocation list. -/
 def revocations : IO System.FilePath := do return (← data) / "revoked"
 
+/-- The tokens revoked as compromised, by revocation id, each with the reason given
+(`Kleis.Token.revokeCompromised`). -/
+def compromised : IO System.FilePath := do return (← data) / "compromised"
+
 end Dirs
 end Kleis
