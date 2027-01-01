@@ -56,7 +56,7 @@ private def listLines (text : String) : List String :=
 /-- Two reasons for one revocation, as one: the later is appended to the earlier, unless it is
 empty or already part of it. -/
 private def joinReasons (first later : String) : String :=
-  if later.isEmpty || first == later then first
+  if later.isEmpty || (first.splitOn "; ").contains later then first
   else if first.isEmpty then later
   else s!"{first}; {later}"
 
@@ -107,7 +107,7 @@ def revokeCompromised (ids : List String) (reason : String) : IO Unit := do
   let reason := compromiseReason reason
   for id in ids do
     let known := existing.compromised.find? (·.1 == id)
-    if known.isNone || known.any (joinReasons ·.2 reason != ·.2) then
+    if known.isNone || known.any fun (_, r) => joinReasons r reason != r then
       Store.appendLine path s!"{id}\t{reason}"
   revoke ids
 
