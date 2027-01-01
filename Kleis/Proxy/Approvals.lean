@@ -33,8 +33,10 @@ the notification goes to; a tap is what decides, and a tap needs a registered ke
    action and the digest of the stored request (`Approval.confirm`).
 2. The record moves from `pending` to `approved` under the approval lock — or does not, if
    something else moved it first, and nothing more happens.
-3. The stored request is decided again, from scratch, as the token stands now: a token revoked
-   or expired since, or a grant changed since to refuse it, and it is not sent.  The decision
+3. The stored request is decided again, from scratch, as the token stands now — or, if that
+   token was revoked or expired since and the request is bound to its identity, as the
+   identity's current token would decide it: no valid token of the identity, or a grant
+   changed since to refuse it, and it is not sent.  The decision
    must be `approve` (or `allow`), and `PendingRequest.release` checks that the request it is
    about has the digest the tap signed; either way it must be by the grant, and spend the
    credential, the record shows (`AuthorizedRequest.agrees`).
@@ -77,9 +79,10 @@ structure Redecided where
   decoded : Option Datalog.Value
 
 /-- Decide a stored request again, exactly as `forward` decides one arriving: the same
-manifest, the token's grants as they are now, the revocations in force now, and the time now. -/
-def redecide (ctx : Context) (h : Approval.Held) (token : Biscuit) (now : Nat) :
-    IO (Except String Redecided) := do
+manifest, the token's grants as they are now, the revocations in force now (`revoked`), the
+facts remembered under `memoryKey`, and the time now. -/
+def redecide (ctx : Context) (h : Approval.Held) (token : Biscuit) (now : Nat)
+    (revoked : List String) (memoryKey : String) : IO (Except String Redecided) := do
   let registry ← ctx.registry.get
   let request := h.request
   let some manifest := registry.forHost? request.host
@@ -90,12 +93,11 @@ def redecide (ctx : Context) (h : Approval.Held) (token : Biscuit) (now : Nat) :
     let decoder := manifest.decoderOfHeaders request.headers request
     let cap := min manifest.maxDecodePrefix ctx.config.maxDecodePrefix
     let decoded ← decodeWhole decoder request.bodyPrefix cap
-    let revocations ← ctx.revocations.get
-    let remembered ← ctx.memory.factsFor token
+    let remembered ← ctx.memory.factsForKey memoryKey
     let choice := Policy.choose grants fun grant => {
       request
       body := Policy.Body.classify decoder.configured (request.bodyPrefix.size != 0) decoded
-      manifest, grant, token, revoked := revocations.ids
+      manifest, grant, token, revoked
       now, clientIp := h.clientIp, requestId := h.requestId, remembered }
     return .ok { manifest, choice, decoded }
 
@@ -208,7 +210,24 @@ def execute (ctx : Context) (h : Approval.Held) (confirmed : Approval.Confirmed)
   let token ← match Token.parse h.token ctx.rootPublic with
     | .ok t => pure t
     | .error e => return ← failWith s!"the token no longer verifies: {e}"
-  match ← redecide ctx h token now with
+  let revoked := (← ctx.revocations.get).ids
+  -- Who the request is decided again as.  While the token that held it is valid, that token.
+  -- Once it is revoked or expired, a request bound to its identity is decided as the identity's
+  -- current token would decide it: the same authority block — facts, grants, rules, checks —
+  -- less the old token's expiry, with the old token's revocation set aside because a valid token
+  -- of the identity was found against the revocations in force now, and with what that token
+  -- remembered.  A token of another identity never speaks for it: the identity is the digest of
+  -- exactly that authority block.  No valid token of the identity, and it is not sent.
+  let (speaker, revokedNow, memoryKey) ←
+    match h.meta.ownTokenDead? revoked now, h.identity with
+    | some why, some identity =>
+      if Token.ownIdentity? token != some identity then
+        return ← failWith "the stored token is not of the identity the request is bound to"
+      match ← Token.liveRecordOf? identity revoked now with
+      | none => return ← failWith (Approval.identityGone why)
+      | some current => pure (Token.withoutExpiry token, [], current.revocationIds.headD "")
+    | _, _ => pure (token, revoked, Memory.keyOf token)
+  match ← redecide ctx h speaker now revokedNow memoryKey with
   | .error e => failWith e
   | .ok { manifest, choice, decoded } =>
     -- The decision must still be to hold the request (or, if the grant has since been changed
@@ -230,7 +249,7 @@ def execute (ctx : Context) (h : Approval.Held) (confirmed : Approval.Confirmed)
     if let some s := result.status then
       if 200 ≤ s && s < 300 then
         let facts := manifest.remember h.request decoded
-        if !facts.isEmpty then ctx.memory.add token facts
+        if !facts.isEmpty then ctx.memory.addForKey memoryKey facts
     let status := if result.status.isSome then Approval.Status.executed else .failed
     finish ctx h status result (if status == .executed then "executed" else "failed")
       s!"sent after approval: {choice.reason}" spent
@@ -238,8 +257,9 @@ def execute (ctx : Context) (h : Approval.Held) (confirmed : Approval.Confirmed)
 /-! ## The bearer's side -/
 
 /-- A record as it stands now: a pending one whose time has passed is marked expired, and one
-whose token is revoked or past its own expiry is withdrawn (`voidIfDead`), each audited, on the
-first look after it happened. -/
+that can never be sent — its token revoked or past its own expiry, and no other token of its
+identity valid — is withdrawn (`voidIfDead`), each audited, on the first look after it
+happened. -/
 def current (ctx : Context) (id : String) : IO (Option Approval.Held) := do
   let now ← Store.now
   match ← Approval.expireIfDue id now with

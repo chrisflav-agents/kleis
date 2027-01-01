@@ -18,10 +18,14 @@ pending ──tap: approve──▶ approved ──sent──▶ executed   (the
    └──ttl passes───────────▶ expired
 ```
 
-A request whose token is revoked, or past the token's own expiry, could never be sent — a tap
-would decide it again and refuse it — so it does not wait for anyone: it is `withdrawn`, with
-`this request's token has been revoked` (or `has expired`) as its result's error, the first
-time anything looks at it (`Kleis.Approval.Store.voidIfDead`).
+A request held by a token with an identity (`Token.ownIdentity?`) is bound to the identity and
+the grant, not to the token: it survives the token's rotation, and waits until its own expiry
+while any token of the identity is valid.  When it is approved it is decided again as the
+identity's current token would decide it, under the grant as it is then.  A request whose token
+has no identity is bound to the token.  Once nothing could send it — the token revoked or past
+its own expiry, and, for one bound to an identity, no other token of the identity valid — it
+does not wait for anyone: it is `withdrawn`, with why as its result's error, the first time
+anything looks at it (`Kleis.Approval.Store.voidIfDead`).
 
 `approved` is written *before* the request is sent, under the daemon's approval lock, and
 nothing moves a record out of `pending` twice; so a request is sent at most once, however many
@@ -105,7 +109,8 @@ structure Held where
   /-- The credential the grant chose, by name, for the page. -/
   credential : Option String
   /-- The bearer's token, printed.  Kept so that an approved request is decided again, as the
-  token stands then: revoked or expired, it is not sent. -/
+  token stands then — or, once it is revoked or expired, as its identity's current token would
+  decide it (`identity`); without a valid token of either, it is not sent. -/
   token : String
   /-- The token's revocation ids, one per block, in order.  All of them tell whose request
   this is, for polling and withdrawing: the authority block alone would not, since tokens
@@ -128,9 +133,10 @@ structure Held where
   /-- When the token stops working by its own expiry checks (`Token.expiryOf?`), if it says. -/
   tokenExpires : Option Nat := none
   /-- The token's identity (`Token.ownIdentity?`): a digest of its authority block, the same for
-  every token issued alike — `none` if the token was attenuated.  An unattenuated token of the
-  same identity sees this request too, so that a bearer whose token was rotated still finds what
-  its earlier token asked for. -/
+  every token issued alike — `none` if the token was attenuated or its bearer unnamed.  What the
+  request is bound to: it outlives the token while another token of the identity is valid, and
+  an unattenuated token of the same identity sees it too, so that a bearer whose token was
+  rotated still finds what its earlier token asked for. -/
   identity : Option String := none
   deriving Inhabited
 

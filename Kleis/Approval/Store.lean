@@ -116,22 +116,46 @@ def tokenRevoked : String := "this request's token has been revoked"
 /-- What a request withdrawn because its token expired says, as its result's error. -/
 def tokenExpired : String := "this request's token has expired"
 
-/-- Why a pending record can never be sent, whatever anyone decides: the token that made it is
-revoked — any of its revocation ids is in `revoked` — or past its own expiry.  A tap would decide
-it again and refuse it, so it does not wait for one. -/
-def Meta.deadToken? (m : Meta) (revoked : List String) (now : Nat) : Option String :=
+/-- Whether the token that made a pending record is dead: revoked — any of its revocation ids is
+in `revoked` — or past its own expiry.  Why, if it is. -/
+def Meta.ownTokenDead? (m : Meta) (revoked : List String) (now : Nat) : Option String :=
   if m.revocationIds.any revoked.contains then some tokenRevoked
   else match m.tokenExpires with
     | some t => if now ≥ t then some tokenExpired else none
     | none => none
 
+/-- What a request says, as its result's error, when its token is dead (`why`) and no other
+token of its identity is valid either. -/
+def identityGone (why : String) : String :=
+  s!"{why}, and no other token of the same identity is valid: whoever asked for it holds no \
+    token any more"
+
+/-- Why a pending record can never be sent, whatever anyone decides.
+
+A record made by a token with an identity (`Held.identity`) is bound to the identity: it waits
+while the token that made it, or any other token of the identity, is valid — `identityLive`
+says whether one is — so that a bearer whose token is rotated does not lose what it asked for.
+Only once no token of the identity is valid can it never be sent.
+
+A record made by a token without one — attenuated, or with an unnamed bearer — is bound to that
+token, and can never be sent once the token is revoked or past its own expiry
+(`ownTokenDead?`).  Either way a tap would decide it again and refuse it, so it does not wait
+for one. -/
+def Meta.deadToken? (m : Meta) (revoked : List String) (now : Nat)
+    (identityLive : Bool := false) : Option String :=
+  match m.ownTokenDead? revoked now, m.identity with
+  | none, _ => none
+  | some why, none => some why
+  | some why, some _ => if identityLive then none else some (identityGone why)
+
 /-- Where a record stands as it is read now, without writing anything: a pending one past its
-time is `expired`, and one whose token is dead (`Meta.deadToken?`) is `withdrawn`, with why.
+time is `expired`, and one that can never be sent (`Meta.deadToken?`) is `withdrawn`, with why.
 For a reader that is not the daemon, which alone writes records (`kleis approval list`). -/
-def Held.standing (h : Held) (revoked : List String) (now : Nat) : Status × Option String :=
+def Held.standing (h : Held) (revoked : List String) (now : Nat) (identityLive : Bool := false) :
+    Status × Option String :=
   if h.status != .pending then (h.status, h.result.bind (·.error))
   else if h.expiredAt now then (.expired, none)
-  else match h.meta.deadToken? revoked now with
+  else match h.meta.deadToken? revoked now identityLive with
     | some why => (.withdrawn, some why)
     | none => (.pending, none)
 
@@ -202,13 +226,15 @@ def create (h : Held) : IO Unit := lock.atomically (save h)
 
 /-- Write a new record, under the lock, unless `max` requests already wait for a decision for
 tokens sharing its authority block — that is, for the token it was issued as and everything
-derived or attenuated from it, which a bearer can make as many of as it likes.  Whether it was
-written. -/
+derived or attenuated from it, which a bearer can make as many of as it likes — or for its
+identity, whose requests outlive each of its tokens and so would otherwise add up over its
+rotations.  Whether it was written. -/
 def createWithin (h : Held) (now max : Nat) : IO Bool :=
   lock.atomically do
     let root := h.revocationIds.head?
     let waiting := (← listMeta).filter fun m =>
-      m.waiting now && root.isSome && m.revocationIds.head? == root
+      m.waiting now && ((root.isSome && m.revocationIds.head? == root) ||
+        (h.identity.isSome && m.identity == h.identity))
     if waiting.length ≥ max then return false
     save h
     return true
@@ -244,21 +270,29 @@ def expireIfDue (id : String) (now : Nat) : IO (Option (Held × Bool)) := do
     | some (.ok h') => return some (h', true)
     | _ => return (← load? id).map (·, false)
 
-/-- A pending record whose token is revoked, or past its own expiry (`Meta.deadToken?`), becomes
-`withdrawn`, with why as its result's error.  One whose own time has passed is left to
-`expireIfDue`.  Returns the record as it now stands, and whether this call withdrew it (so the
-caller audits that once). -/
-def voidIfDead (id : String) (revoked : List String) (now : Nat) :
-    IO (Option (Held × Bool)) := do
+/-- A pending record that can never be sent (`Meta.deadToken?`) becomes `withdrawn`, with why as
+its result's error.  `identityLive` is asked, for a record bound to an identity whose own token
+is dead, whether another token of the identity is valid.  One whose own time has passed is left
+to `expireIfDue`.  Returns the record as it now stands, and whether this call withdrew it (so
+the caller audits that once). -/
+def voidIfDead (id : String) (revoked : List String) (now : Nat)
+    (identityLive : String → IO Bool := fun _ => pure false) : IO (Option (Held × Bool)) := do
   match ← load? id with
   | none => return none
   | some h =>
-    let dead (h : Held) := if h.status != .pending || h.expiredAt now then none
-      else h.meta.deadToken? revoked now
-    if (dead h).isNone then return some (h, false)
-    match ← transition id (fun h =>
-        match dead h with
-        | some why => .ok { h with status := .withdrawn, result := some { error := some why } }
+    let live (h : Held) : IO Bool :=
+      match h.status == .pending, h.meta.ownTokenDead? revoked now, h.identity with
+      | true, some _, some i => identityLive i
+      | _, _, _ => pure false
+    let dead (h : Held) (live : Bool) := if h.status != .pending || h.expiredAt now then none
+      else h.meta.deadToken? revoked now live
+    let isLive ← live h
+    if (dead h isLive).isNone then return some (h, false)
+    match ← transition id (fun h' =>
+        -- Asked again of the record as the lock finds it; its identity, found without a valid
+        -- token a moment ago, is taken to still have none.
+        match dead h' false with
+        | some why => .ok { h' with status := .withdrawn, result := some { error := some why } }
         | none => .error "no longer pending") with
     | some (.ok h') => return some (h', true)
     | _ => return (← load? id).map (·, false)

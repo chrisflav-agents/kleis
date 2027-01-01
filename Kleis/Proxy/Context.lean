@@ -101,17 +101,18 @@ def Memory.load : IO Memory := do
               entries := entries.push (key, f, expires)
   return ⟨← Std.Mutex.new entries⟩
 
-/-- The facts remembered for a token. -/
-def Memory.factsFor (m : Memory) (token : LeanBiscuit.Token.Biscuit) : IO (List Builder.Fact) :=
-  let key := Memory.keyOf token
+/-- The facts remembered under a key (`Memory.keyOf`). -/
+def Memory.factsForKey (m : Memory) (key : String) : IO (List Builder.Fact) :=
   m.entries.atomically do
     let now ← Store.now
     return ((← get).filter fun (k, _, e) => k == key && (e == 0 || e > now)).toList.map (·.2.1)
 
-/-- Remember facts for a token, once each. -/
-def Memory.add (m : Memory) (token : LeanBiscuit.Token.Biscuit) (facts : List Builder.Fact) :
-    IO Unit := do
-  let key := Memory.keyOf token
+/-- The facts remembered for a token. -/
+def Memory.factsFor (m : Memory) (token : LeanBiscuit.Token.Biscuit) : IO (List Builder.Fact) :=
+  m.factsForKey (Memory.keyOf token)
+
+/-- Remember facts under a key (`Memory.keyOf`), once each. -/
+def Memory.addForKey (m : Memory) (key : String) (facts : List Builder.Fact) : IO Unit := do
   if key.isEmpty then return
   let expires := ((← Token.findIssuedExactly? key).map (·.expires)).getD 0
   m.entries.atomically do
@@ -129,6 +130,11 @@ def Memory.add (m : Memory) (token : LeanBiscuit.Token.Biscuit) (facts : List Bu
           (Json.render (.obj [("token", .str key), ("fact", fj),
                               ("expires", .num (toString expires))]))
         modify (·.push (key, f, expires))
+
+/-- Remember facts for a token, once each. -/
+def Memory.add (m : Memory) (token : LeanBiscuit.Token.Biscuit) (facts : List Builder.Fact) :
+    IO Unit :=
+  m.addForKey (Memory.keyOf token) facts
 
 /-- Everything a connection handler needs. -/
 structure Context where

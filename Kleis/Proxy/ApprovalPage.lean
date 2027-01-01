@@ -180,9 +180,10 @@ def approvalPageHtml (config : Config) (h : Approval.Held) (approvers : List App
       ("deny", .str (Base64.encodeUrl (Approval.challenge h.id .deny digest)))])]
   let actions :=
     if !pending then
-      -- Withdrawn because its token is dead: the reason (`Approval.tokenRevoked`) is said.
+      -- Withdrawn because its token is dead, or approved and not sent: the reason
+      -- (`Approval.tokenRevoked`, `Approval.identityGone`, a refusal) is said.
       let why := match h.status, h.result.bind (·.error) with
-        | .withdrawn, some e => s!": {htmlEscape e}"
+        | .withdrawn, some e | .failed, some e => s!": {htmlEscape e}"
         | _, _ => ""
       s!"<p>This request is <span class=\"state\">{h.status.name}</span>{why}; there is nothing to decide.</p>"
     else if approvers.isEmpty then
