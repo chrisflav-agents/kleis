@@ -122,7 +122,7 @@ private def mintFor (ctx : Context) (issuer : Issuer) (body : Json) :
   if ttl == 0 then return .error (400, "`ttl` must be positive")
   if ttl > issuer.maxTtl then
     return .error (403, s!"the issuer `{issuer.name}` may issue tokens of at most {issuer.maxTtl}s")
-  let mut facts : List Builder.Fact := []
+  let mut facts : Array Builder.Fact := #[]
   for fj in body.arr? "facts" do
     match Token.factOfJson fj with
     | .error e => return .error (400, e)
@@ -132,10 +132,10 @@ private def mintFor (ctx : Context) (issuer : Issuer) (body : Json) :
         return .error (403, s!"`{name}` is reserved and cannot be issued as a fact")
       if !issuer.mayState name then
         return .error (403, s!"the issuer `{issuer.name}` may not state `{name}` facts")
-      facts := facts ++ [f]
+      facts := facts.push f
   let bearer := (body.str? "bearer").getD s!"{issuer.name}:unnamed"
   match ← Token.mint (← ctx.registry.get)
-      { grants, bearer, ttl, facts, issuedBy := some issuer.name } with
+      { grants, bearer, ttl, facts := facts.toList, issuedBy := some issuer.name } with
   | .error e => return .error (400, e)
   | .ok (token, record) =>
     return .ok (.obj [("token", .str (Token.print token)),
@@ -177,7 +177,7 @@ private def deriveFor (ctx : Context) (issuer : Issuer) (body : Json) :
   | some spec, none =>
     if !issuer.maySpec spec then
       return .error (403, s!"the issuer `{issuer.name}` may not derive tokens from the spec `{spec}`")
-    let mut facts : List Builder.Fact := []
+    let mut facts : Array Builder.Fact := #[]
     for fj in body.arr? "facts" do
       match Token.factOfJson fj with
       | .error e => return .error (400, e)
@@ -187,9 +187,9 @@ private def deriveFor (ctx : Context) (issuer : Issuer) (body : Json) :
           return .error (403, s!"`{name}` is reserved and cannot be issued as a fact")
         if !issuer.mayState name then
           return .error (403, s!"the issuer `{issuer.name}` may not state `{name}` facts")
-        facts := facts ++ [f]
+        facts := facts.push f
     match ← Token.mint registry
-        { grants := [], specs := [spec], checks, narrowings, bearer, ttl, facts
+        { grants := [], specs := [spec], checks, narrowings, bearer, ttl, facts := facts.toList
           issuedBy := some issuer.name } with
     | .error e => return .error (400, e)
     | .ok (token, record) => return .ok (← answer token record)

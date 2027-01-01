@@ -91,13 +91,13 @@ private def hex4 (p : P) : Except String (Nat × P) := do
 
 /-- Read a string body, the opening quote already consumed. -/
 private def stringBody (p : P) : Except String (String × P) :=
-  let rec go (p : P) (acc : List Char) (fuel : Nat) : Except String (String × P) :=
+  let rec go (p : P) (acc : String) (fuel : Nat) : Except String (String × P) :=
     match fuel with
     | 0 => throw "unterminated string"
     | fuel + 1 =>
       match peek? p with
       | none => throw "unterminated string"
-      | some '"' => .ok (String.ofList acc.reverse, { p with pos := p.pos + 1 })
+      | some '"' => .ok (acc, { p with pos := p.pos + 1 })
       | some '\\' =>
         let p := { p with pos := p.pos + 1 }
         match peek? p with
@@ -105,14 +105,14 @@ private def stringBody (p : P) : Except String (String × P) :=
         | some c =>
           let p1 := { p with pos := p.pos + 1 }
           match c with
-          | '"' => go p1 ('"' :: acc) fuel
-          | '\\' => go p1 ('\\' :: acc) fuel
-          | '/' => go p1 ('/' :: acc) fuel
-          | 'b' => go p1 (Char.ofNat 8 :: acc) fuel
-          | 'f' => go p1 (Char.ofNat 12 :: acc) fuel
-          | 'n' => go p1 ('\n' :: acc) fuel
-          | 'r' => go p1 ('\r' :: acc) fuel
-          | 't' => go p1 ('\t' :: acc) fuel
+          | '"' => go p1 (acc.push '"') fuel
+          | '\\' => go p1 (acc.push '\\') fuel
+          | '/' => go p1 (acc.push '/') fuel
+          | 'b' => go p1 (acc.push (Char.ofNat 8)) fuel
+          | 'f' => go p1 (acc.push (Char.ofNat 12)) fuel
+          | 'n' => go p1 (acc.push '\n') fuel
+          | 'r' => go p1 (acc.push '\r') fuel
+          | 't' => go p1 (acc.push '\t') fuel
           | 'u' => do
             let (hi, p2) ← hex4 p1
             -- A high surrogate is only meaningful paired with a low one; an
@@ -120,20 +120,20 @@ private def stringBody (p : P) : Except String (String × P) :=
             -- server would accept does not become a proxy error.
             if 0xD800 ≤ hi && hi ≤ 0xDBFF then
               match literal p2 "\\u" with
-              | .error _ => go p2 (Char.ofNat 0xFFFD :: acc) fuel
+              | .error _ => go p2 (acc.push (Char.ofNat 0xFFFD)) fuel
               | .ok p3 => do
                 let (lo, p4) ← hex4 p3
                 if 0xDC00 ≤ lo && lo ≤ 0xDFFF then
                   let cp := 0x10000 + (hi - 0xD800) * 0x400 + (lo - 0xDC00)
-                  go p4 (Char.ofNat cp :: acc) fuel
-                else go p4 (Char.ofNat 0xFFFD :: Char.ofNat 0xFFFD :: acc) fuel
-            else if 0xDC00 ≤ hi && hi ≤ 0xDFFF then go p2 (Char.ofNat 0xFFFD :: acc) fuel
-            else go p2 (Char.ofNat hi :: acc) fuel
+                  go p4 (acc.push (Char.ofNat cp)) fuel
+                else go p4 ((acc.push (Char.ofNat 0xFFFD)).push (Char.ofNat 0xFFFD)) fuel
+            else if 0xDC00 ≤ hi && hi ≤ 0xDFFF then go p2 (acc.push (Char.ofNat 0xFFFD)) fuel
+            else go p2 (acc.push (Char.ofNat hi)) fuel
           | c => throw s!"unknown escape `\\{c}`"
       | some c =>
         if c.toNat < 0x20 then throw "a control character in a string must be escaped"
-        else go { p with pos := p.pos + 1 } (c :: acc) fuel
-  go p [] (p.src.size + 1)
+        else go { p with pos := p.pos + 1 } (acc.push c) fuel
+  go p "" (p.src.size + 1)
 
 /-- Read a number, keeping its source text. -/
 private def number (p : P) : Except String (String × P) :=
@@ -229,7 +229,7 @@ end
 `maxDepth` deep: the reader recurses once per level, so the bound on the stack is this and not
 the length of the input. -/
 def parse (s : String) (maxDepth : Nat := 256) : Except String Json := do
-  let src := s.toList.toArray
+  let src := s.foldl (init := Array.emptyWithCapacity s.length) Array.push
   let (v, p) ← value ⟨src, 0⟩ (src.size + 1) maxDepth
   let p := skipWs p
   if p.pos < p.src.size then throw s!"trailing input at offset {p.pos}" else pure v
@@ -251,45 +251,55 @@ partial def hasDuplicateKeys : Json → Bool
   | .arr l => l.any hasDuplicateKeys
   | _ => false
 
-/-- Escape a string for output. -/
-def escape (s : String) : String :=
-  String.ofList (s.toList.flatMap fun c =>
-    if c == '"' then ['\\', '"']
-    else if c == '\\' then ['\\', '\\']
-    else if c == '\n' then ['\\', 'n']
-    else if c == '\r' then ['\\', 'r']
-    else if c == '\t' then ['\\', 't']
+/-- Append a string, escaped for output, to `out`. -/
+def escapeInto (out : String) (s : String) : String :=
+  s.foldl (init := out) fun out c =>
+    if c == '"' then out ++ "\\\""
+    else if c == '\\' then out ++ "\\\\"
+    else if c == '\n' then out ++ "\\n"
+    else if c == '\r' then out ++ "\\r"
+    else if c == '\t' then out ++ "\\t"
     else if c.toNat < 0x20 then
       let h := Str.toHex c.toNat
-      let pad := String.ofList (List.replicate (4 - h.length) '0')
-      ('\\' :: 'u' :: (pad ++ h).toList)
-    else [c])
+      out ++ "\\u" ++ String.ofList (List.replicate (4 - h.length) '0') ++ h
+    else out.push c
+
+/-- Escape a string for output. -/
+def escape (s : String) : String := escapeInto "" s
+
+/-! Rendering appends to one string as it goes rather than joining the renderings of the parts:
+a join copies what it joins, so a value nested `n` deep, or the `n`th member of an object, would
+be copied `n` times, and a held request's record holds a body of megabytes. -/
 
 mutual
 
-/-- Render, compactly. -/
-def render : Json → String
-  | .null => "null"
-  | .bool true => "true"
-  | .bool false => "false"
-  | .num n => n
-  | .str s => "\"" ++ escape s ++ "\""
-  | .arr l => "[" ++ renderList l ++ "]"
-  | .obj fs => "{" ++ renderFields fs ++ "}"
+/-- Append the compact rendering of a value to `out`. -/
+def renderInto (out : String) : Json → String
+  | .null => out ++ "null"
+  | .bool true => out ++ "true"
+  | .bool false => out ++ "false"
+  | .num n => out ++ n
+  | .str s => (escapeInto (out.push '"') s).push '"'
+  | .arr l => (renderListInto (out.push '[') l).push ']'
+  | .obj fs => (renderFieldsInto (out.push '{') fs).push '}'
 
-/-- Render array elements, comma separated. -/
-def renderList : List Json → String
-  | [] => ""
-  | [x] => render x
-  | x :: xs => render x ++ ", " ++ renderList xs
+/-- Append array elements, comma separated. -/
+def renderListInto (out : String) : List Json → String
+  | [] => out
+  | [x] => renderInto out x
+  | x :: xs => renderListInto (renderInto out x ++ ", ") xs
 
-/-- Render object members, comma separated. -/
-def renderFields : List (String × Json) → String
-  | [] => ""
-  | [(k, v)] => "\"" ++ escape k ++ "\": " ++ render v
-  | (k, v) :: xs => "\"" ++ escape k ++ "\": " ++ render v ++ ", " ++ renderFields xs
+/-- Append object members, comma separated. -/
+def renderFieldsInto (out : String) : List (String × Json) → String
+  | [] => out
+  | [(k, v)] => renderInto (escapeInto (out.push '"') k ++ "\": ") v
+  | (k, v) :: xs =>
+    renderFieldsInto (renderInto (escapeInto (out.push '"') k ++ "\": ") v ++ ", ") xs
 
 end
+
+/-- Render, compactly. -/
+def render (j : Json) : String := renderInto "" j
 
 /-! ## Access -/
 

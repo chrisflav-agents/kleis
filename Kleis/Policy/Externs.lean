@@ -184,11 +184,13 @@ A path that climbs above its root stays at the root, which is what every
 server does and what a policy comparing against a prefix has to assume. -/
 def pathNormalize (p : String) : String :=
   let absolute := p.startsWith "/"
+  -- The segments kept, last first: a path is the client's, and appending to the end of a list
+  -- would copy it once for every segment.
   let out := (p.splitOn "/").foldl (init := ([] : List String)) fun acc seg =>
     if seg.isEmpty || seg == "." then acc
-    else if seg == ".." then acc.dropLast
-    else acc ++ [seg]
-  (if absolute then "/" else "") ++ "/".intercalate out
+    else if seg == ".." then acc.drop 1
+    else seg :: acc
+  (if absolute then "/" else "") ++ "/".intercalate out.reverse
 
 /-! ## The table -/
 

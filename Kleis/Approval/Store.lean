@@ -183,20 +183,42 @@ def listMeta : IO (List Meta) := do
         if let .ok h := Json.parse text >>= Held.ofJson then out := out.push h.meta
   return (out.qsort (fun a b => a.created < b.created)).toList
 
+/-- A record's two files, rendered and ready to write.  The record holds the request's body
+(and later the origin's answer), which can be megabytes, so it is rendered before `lock` is
+taken and only written under it. -/
+structure Rendered where
+  /-- Which record. -/
+  id : String
+  /-- The record's file. -/
+  record : Bytes
+  /-- Its metadata's file. -/
+  meta : Bytes
+
+/-- Render a record's files. -/
+def Rendered.of (h : Held) : Rendered :=
+  { id := h.id, record := Bytes.ofString (Json.render h.toJson)
+    meta := Bytes.ofString (Json.render h.meta.toJson) }
+
+/-- Write a rendered record. -/
+def Rendered.save (r : Rendered) : IO Unit := do
+  Store.writeSecret (← fileOf r.id) r.record
+  Store.writeSecret (← metaFileOf r.id) r.meta
+
 /-- Write a record. -/
-def save (h : Held) : IO Unit := do
-  Store.writeSecret (← fileOf h.id) (Bytes.ofString (Json.render h.toJson))
-  Store.writeSecret (← metaFileOf h.id) (Bytes.ofString (Json.render h.meta.toJson))
+def save (h : Held) : IO Unit := (Rendered.of h).save
+
+/-- A record's file, read. -/
+private def parseRecord (id text : String) : IO Held :=
+  match Json.parse text >>= Held.ofJson with
+  | .ok h => return h
+  | .error e => throw (IO.userError s!"the approval record {id} does not read: {e}")
 
 /-- Read a record, if there is one by that id. -/
 def load? (id : String) : IO (Option Held) := do
   if !validId id then return none
   match ← Store.read? (← fileOf id) with
   | none => return none
-  | some text =>
-    match Json.parse text >>= Held.ofJson with
-    | .ok h => return some h
-    | .error e => throw (IO.userError s!"the approval record {id} does not read: {e}")
+  | some text => return some (← parseRecord id text)
 
 /-- Every record, oldest first. -/
 def list : IO (List Held) := do
@@ -208,35 +230,51 @@ def list : IO (List Held) := do
   return (out.qsort (fun a b => a.created < b.created)).toList
 
 /-- Change a record: read it, apply `step`, write what it returns — all under `lock`.  `none`
-if there is no such record; the step's error, with nothing written, if it refuses. -/
+if there is no such record; the step's error, with nothing written, if it refuses.
+
+The record is read and parsed once before the lock is taken; under it, the file is read again,
+and only parsed again if it is no longer what was parsed.  Comparing the text is a copy's work,
+where parsing a record that holds a body of megabytes is much more, and every other change to
+every record waits for whatever is done under the lock. -/
 def transition (id : String) (step : Held → Except String Held) :
-    IO (Option (Except String Held)) :=
+    IO (Option (Except String Held)) := do
+  if !validId id then return none
+  let file ← fileOf id
+  let before ← Store.read? file
+  let parsed ← match before with
+    | some text => try some <$> parseRecord id text catch _ => pure none
+    | none => pure none
   lock.atomically do
-    match ← load? id with
-    | none => return none
-    | some h =>
-      match step h with
-      | .error e => return some (.error e)
-      | .ok h' =>
-        save h'
-        return some (.ok h')
+    let some text ← Store.read? file | return none
+    let h ← match before, parsed with
+      | some b, some h => if b == text then pure h else parseRecord id text
+      | _, _ => parseRecord id text
+    match step h with
+    | .error e => return some (.error e)
+    | .ok h' =>
+      save h'
+      return some (.ok h')
 
 /-- Write a new record, under the lock. -/
-def create (h : Held) : IO Unit := lock.atomically (save h)
+def create (h : Held) : IO Unit := do
+  let rendered := Rendered.of h
+  lock.atomically rendered.save
 
 /-- Write a new record, under the lock, unless `max` requests already wait for a decision for
 tokens sharing its authority block — that is, for the token it was issued as and everything
 derived or attenuated from it, which a bearer can make as many of as it likes — or for its
 identity, whose requests outlive each of its tokens and so would otherwise add up over its
-rotations.  Whether it was written. -/
-def createWithin (h : Held) (now max : Nat) : IO Bool :=
+rotations.  Whether it was written.  The record is rendered first (`Rendered`): under the lock
+are only the count and the write. -/
+def createWithin (h : Held) (now max : Nat) : IO Bool := do
+  let rendered := Rendered.of h
   lock.atomically do
     let root := h.revocationIds.head?
     let waiting := (← listMeta).filter fun m =>
       m.waiting now && ((root.isSome && m.revocationIds.head? == root) ||
         (h.identity.isSome && m.identity == h.identity))
     if waiting.length ≥ max then return false
-    save h
+    rendered.save
     return true
 
 /-- Delete the records done with `retention` seconds ago or more.  Each is read whole and
