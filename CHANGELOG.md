@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added
+
+- A token can be revoked as compromised: `kleis token revoke <id> --compromised [--reason <text>]`,
+  or `"compromised": true` and an optional `"reason"` on `POST /.kleis/v1/revoke`. Its revocation
+  ids are listed with the reason in `$data/compromised`, and every request it (or an attenuation
+  of it) held for approval is withdrawn with the reason, even while another token of its identity
+  is valid; one approved but not yet sent is not sent. A plain revocation is for rotation and
+  keeps leaving such requests to the identity. See `docs/design/approvals.md` §5.
+- The approval page names the token that made the request and when it was issued, and, when that
+  token is revoked or expired, says that approving decides the request as the identity's current
+  token.
+
 ### Changed
 
 - A request held for approval by a token with an identity (an unattenuated token whose bearer was
@@ -15,7 +27,10 @@
   show. Requests of tokens without an identity are still withdrawn when their token is revoked or
   expires. See `docs/design/approvals.md` §5.
 - Issued-token records now keep the token's identity, and `$data/issued/identities/<identity>` lists
-  the tokens issued under each identity.
+  the tokens issued under each identity that may still be valid: issuing one drops those already
+  expired or revoked.
+- A request bound to an identity and decided again as its current token is decided against the
+  revocations in force, less the stored token's own.
 - `approvals.max_pending` also bounds the requests waiting for one identity, across its tokens.
 - A token of the same identity sending the same bytes as a pending request gets that request's
   approval back instead of a second one.

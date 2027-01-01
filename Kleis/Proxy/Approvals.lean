@@ -35,8 +35,8 @@ the notification goes to; a tap is what decides, and a tap needs a registered ke
    something else moved it first, and nothing more happens.
 3. The stored request is decided again, from scratch, as the token stands now — or, if that
    token was revoked or expired since and the request is bound to its identity, as the
-   identity's current token would decide it: no valid token of the identity, or a grant
-   changed since to refuse it, and it is not sent.  The decision
+   identity's current token would decide it: no valid token of the identity, the token revoked
+   as compromised, or a grant changed since to refuse it, and it is not sent.  The decision
    must be `approve` (or `allow`), and `PendingRequest.release` checks that the request it is
    about has the digest the tap signed; either way it must be by the grant, and spend the
    credential, the record shows (`AuthorizedRequest.agrees`).

@@ -25,7 +25,8 @@ identity's current token would decide it, under the grant as it is then.  A requ
 has no identity is bound to the token.  Once nothing could send it — the token revoked or past
 its own expiry, and, for one bound to an identity, no other token of the identity valid — it
 does not wait for anyone: it is `withdrawn`, with why as its result's error, the first time
-anything looks at it (`Kleis.Approval.Store.voidIfDead`).
+anything looks at it (`Kleis.Approval.Store.voidIfDead`).  So is one whose token was revoked as
+compromised (`Kleis.Token.revokeCompromised`), whichever other token of its identity is valid.
 
 `approved` is written *before* the request is sent, under the daemon's approval lock, and
 nothing moves a record out of `pending` twice; so a request is sent at most once, however many
