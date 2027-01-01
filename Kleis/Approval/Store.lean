@@ -289,8 +289,14 @@ def voidIfDead (id : String) (revoked : List String) (now : Nat)
     let isLive ← live h
     if (dead h isLive).isNone then return some (h, false)
     match ← transition id (fun h' =>
-        -- Asked again of the record as the lock finds it; its identity, found without a valid
-        -- token a moment ago, is taken to still have none.
+        -- Asked again of the record as the lock finds it, with its identity taken to have no
+        -- valid token (`false`) rather than looked up again: the step under the lock is pure,
+        -- and `identityLive` found none a moment ago.  This fails safe.  If a token of the
+        -- identity was issued in between, the record is withdrawn anyway, which is what it
+        -- would have been had the lookup come a moment earlier; the bearer asks again.  Taking
+        -- `false` can only withdraw a record, never keep one that is dead: the record as found
+        -- under the lock is withdrawn only if it is still pending, not past its time, and its
+        -- own token is dead.
         match dead h' false with
         | some why => .ok { h' with status := .withdrawn, result := some { error := some why } }
         | none => .error "no longer pending") with
