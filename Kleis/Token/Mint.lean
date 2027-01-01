@@ -86,7 +86,7 @@ def mint (registry : Service.Registry) (r : MintRequest) :
       now ephemeral with
   | .error e => return .error e
   | .ok (token, record) =>
-    let record := { record with narrowings := r.narrowings }
+    let record := { record with narrowings := r.narrowings, identity := ownIdentity? token }
     recordIssued record
     return .ok (token, record)
 
