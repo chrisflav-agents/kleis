@@ -821,6 +821,39 @@ def compromiseTests (ctx : Proxy.Context) (key : Key) (port : Nat) (seen : IO.Re
   checkEq "saying why" (done.result.bind (·.error)) (some (Approval.tokenCompromised "stolen"))
   checkEq "and is not sent" (← sentTo "comp-x@example.org") 0
 
+  -- Revoked as compromised with the command line — the files only, the daemon's copy untouched —
+  -- after the approval and before the send: not sent, without waiting for the next reload.
+  let cli ← recordedToken s!"comp-{run}" (now + 4)
+  let some idC ← pure (approvalIdOf (← through ctx cli port "/send" "{\"to\": [\"comp-c@example.org\"]}"))
+    | check "a request to revoke from the command line is held" false
+  let some hc ← Approval.load? idC | check "stored" false
+  let ac ← key.assert (Approval.challenge idC .approve (Approval.digest hc.request)) originUrl "localhost"
+  let fieldC (k : String) : Bytes := ((ac.str? k) >>= Base64.decodeUrl?).getD ByteArray.empty
+  let confirmedC ← match Approval.confirm (Proxy.relyingParty ctx) (← Approval.loadApprovers) idC
+      .approve (Approval.digest hc.request)
+      { credentialId := fieldC "credential_id", clientDataJSON := fieldC "client_data"
+        authenticatorData := fieldC "authenticator_data", signature := fieldC "signature"
+        userHandle := none } with
+    | .ok (c, approver) => do
+      Approval.updateApprover approver
+      pure c
+    | .error e => throw (IO.userError e)
+  let some (.ok approvedC) ← Approval.transition idC fun h => .ok { h with status := .approved }
+    | check "moved to approved" false
+  Token.revokeCompromised (idsOf cli) "revoked by hand"
+  let doneC ← Proxy.execute ctx approvedC confirmedC
+  checkEq "revoked on disk only, it fails at send time" doneC.status.name "failed"
+  checkEq "saying why" (doneC.result.bind (·.error)) (some (Approval.tokenCompromised "revoked by hand"))
+  checkEq "and is not sent" (← sentTo "comp-c@example.org") 0
+
+  -- Revoked as compromised twice, with two reasons: both are kept.
+  let twice ← recordedToken s!"comp-twice-{run}" now
+  Token.revokeCompromised (idsOf twice) "first"
+  Token.revokeCompromised (idsOf twice) "second"
+  Token.revokeCompromised (idsOf twice) "second"
+  checkEq "a later reason is added to the first, once" ((← Token.loadRevocations).compromisedWhy? (idsOf twice))
+    (some "first; second")
+
   -- On disk: the list of tokens revoked as compromised, read back with the revocation list.
   let diskToken ← recordedToken s!"comp-disk-{run}" now
   Token.revokeCompromised (idsOf diskToken) "disk\ttest"

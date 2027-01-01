@@ -254,17 +254,17 @@ private def revokeFor (ctx : Context) (issuer : Issuer) (body : Json) :
     | return .error (404, "no token with that revocation id was issued")
   if record.issuedBy != some issuer.name then
     return .error (403, s!"the issuer `{issuer.name}` did not issue that token")
-  -- `"compromised": true`, or a `reason`, revokes it as compromised (`Token.revokeCompromised`):
-  -- what it held for approval is withdrawn too, whichever other token of its identity is valid.
-  let compromised := body.bool? "compromised" == some true || (body.str? "reason").isSome
+  -- `"compromised": true` revokes it as compromised (`Token.revokeCompromised`), with the
+  -- `reason` if one is given: what it held for approval is withdrawn too, whichever other token
+  -- of its identity is valid.  A `reason` without it is refused, not taken for a compromise.
+  let compromised := body.bool? "compromised" == some true
+  if !compromised && (body.str? "reason").isSome then
+    return .error (400, "a `reason` goes with `\"compromised\": true`")
   let reason := Token.compromiseReason ((body.str? "reason").getD "")
   if compromised then Token.revokeCompromised record.revocationIds reason
   else Token.revoke record.revocationIds
-  ctx.revocations.modify fun r =>
-    { r with ids := r.ids ++ record.revocationIds.filter (!r.ids.contains ·)
-             compromised := r.compromised ++ (if compromised then
-               (record.revocationIds.filter fun id => !r.compromised.any (·.1 == id)).map
-                 (·, reason) else []) }
+  -- A union with what is on disk, which has the reasons the token was revoked with so far.
+  ctx.revocations.modify (← Token.loadRevocations).merge
   -- What the token held for approval can no longer be sent, so it no longer waits.  The
   -- revocation has taken effect: a failure here is logged, not answered, and `Proxy.current`
   -- withdraws such a request the first time it is looked at.

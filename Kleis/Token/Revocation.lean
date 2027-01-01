@@ -53,18 +53,30 @@ def Revocations.compromisedWhy? (r : Revocations) (ids : List String) : Option S
 private def listLines (text : String) : List String :=
   ((text.splitOn "\n").map Str.trim).filter fun l => !l.isEmpty && !l.startsWith "#"
 
+/-- Two reasons for one revocation, as one: the later is appended to the earlier, unless it is
+empty or already part of it. -/
+private def joinReasons (first later : String) : String :=
+  if later.isEmpty || first == later then first
+  else if first.isEmpty then later
+  else s!"{first}; {later}"
+
 /-- Read the revocation list. -/
 def loadRevocations : IO Revocations := do
   let ids := match ← Store.read? (← Dirs.revocations) with
     | none => []
     | some text => listLines text
   -- `<id>\t<reason>`, one per line; an id with no reason was revoked as compromised all the same.
+  -- An id listed on several lines (revoked as compromised again, with another reason) is one
+  -- entry, its reasons joined in the order they were given.
   let compromised := match ← Store.read? (← Dirs.compromised) with
     | none => []
-    | some text => (listLines text).map fun l =>
-      match l.splitOn "\t" with
-      | id :: rest => (Str.trim id, Str.trim ("\t".intercalate rest))
-      | [] => (l, "")
+    | some text => (listLines text).foldl (init := []) fun acc l =>
+      let (id, why) := match l.splitOn "\t" with
+        | id :: rest => (Str.trim id, Str.trim ("\t".intercalate rest))
+        | [] => (l, "")
+      if acc.any (·.1 == id) then
+        acc.map fun (i, w) => if i == id then (i, joinReasons w why) else (i, w)
+      else acc ++ [(id, why)]
   return { ids, compromised }
 
 /-- Revoke every identifier of a token, by its recorded identifiers. -/
@@ -86,13 +98,16 @@ as compromised.  What the token held for approval is then withdrawn with the rea
 another token of its identity is valid — unlike a revocation for rotation, which leaves those
 requests to the identity.  Listed as compromised before it is revoked, so that a daemon that sees
 the revocation already knows it was for a compromise.  A token revoked before may be revoked as
-compromised later. -/
+compromised later.  Revoked as compromised again with another reason, the reason is added to the
+ones already given (read back joined with `; `) rather than dropped; the same reason twice is
+kept once. -/
 def revokeCompromised (ids : List String) (reason : String) : IO Unit := do
   let path ← Dirs.compromised
   let existing ← loadRevocations
   let reason := compromiseReason reason
   for id in ids do
-    if !existing.compromised.any (·.1 == id) then
+    let known := existing.compromised.find? (·.1 == id)
+    if known.isNone || known.any (joinReasons ·.2 reason != ·.2) then
       Store.appendLine path s!"{id}\t{reason}"
   revoke ids
 

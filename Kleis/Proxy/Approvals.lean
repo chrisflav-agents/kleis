@@ -210,6 +210,9 @@ def execute (ctx : Context) (h : Approval.Held) (confirmed : Approval.Confirmed)
   let token ← match Token.parse h.token ctx.rootPublic with
     | .ok t => pure t
     | .error e => return ← failWith s!"the token no longer verifies: {e}"
+  -- Read from disk now, not taken from the daemon's copy, which a revocation made with the command
+  -- line reaches only at the next reload: one made since the request was approved still stops it.
+  ctx.revocations.modify (← Token.loadRevocations).merge
   let revocations ← ctx.revocations.get
   let revoked := revocations.ids
   -- Revoked as compromised — the token, or the one it was attenuated from — and it is not sent,

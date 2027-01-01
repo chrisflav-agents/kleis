@@ -350,7 +350,8 @@ def cmdToken (args : Args) : IO Unit := do
       say "every attenuation derived from it is revoked with it"
     | none => do
       revoke [needle]
-      say s!"revoked `{needle}` (no issue record found; the identifier is listed anyway)"
+      say s!"revoked `{needle}` (no issue record matches it, whole or as a prefix; \
+        the identifier as given is recorded as revoked, and matches nothing)"
     if compromised then
       say s!"as compromised ({Token.compromiseReason (reason.getD "")}): the requests it held \
         for approval are withdrawn, whichever other token of its identity is valid"
