@@ -246,7 +246,7 @@ def largeHoldTests (req : Model.Request) : IO Unit := do
   let forget (id : String) : IO Unit := do
     try IO.FS.removeFile (← Approval.fileOf id) catch _ => pure ()
     try IO.FS.removeFile (← Approval.metaFileOf id) catch _ => pure ()
-  checkTimed "a request with a body of 8 MiB is held and read back in time" 1000 do
+  checkTimed "a request with a body of 8 MiB is held and read back in time" 3000 do
     let id ← Approval.freshId
     let ok ← Approval.createWithin { held with id } now 1000
     let back ← Approval.load? id

@@ -37,6 +37,4 @@
 
 ### Fixed
 
-- Large held requests no longer stall the approval store. Base64 and JSON encoding and decoding
-  take time linear in the body, and a held request's record is rendered before the approval lock
-  is taken, so the lock covers only the count of waiting requests and the write.
+- Large held requests no longer stall the approval store.
