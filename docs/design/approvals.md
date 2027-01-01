@@ -72,8 +72,8 @@ On an `approve` decision, `Proxy.hold`:
    approves every byte, so every byte must be kept.  A chunked body longer than the decoder's
    prefix cannot be put back together and is refused (413); send it with a `Content-Length`;
 2. stores the request — method, scheme, host, port, path and query, every header kleis would
-   forward, the body — with the token, the deciding grant and policy, and the request's
-   **digest** (§4), as `$data/approvals/<id>.json`, owner-only.  `Proxy-Authorization`,
+   forward, the body — with the token, its identity (§5), the deciding grant and policy, and the
+   request's **digest** (§4), as `$data/approvals/<id>.json`, owner-only.  `Proxy-Authorization`,
    `X-Kleis-Token` and the client's own `Authorization` are not kept;
 3. tells somebody (§6), and audits it;
 4. answers the bearer **`403`**, with `X-Kleis-Approval: <id>`, `X-Kleis-Approval-Status`,
@@ -87,12 +87,14 @@ client, and carries the id for the clients that do know.
 
 The same bearer sending the same bytes again while the first is pending gets the first approval
 back, so a client that retries on the 403 does not multiply approvals.  "The same bearer" is the
-token that made it or an attenuation of it (§5), never a sibling.
+token that made it, an attenuation of it, or another unattenuated token of its identity (§5),
+never a sibling.
 
 Held requests are bounded.  At most `approvals.max_pending` (32) wait for a decision at once for
 one token and everything derived or attenuated from it — counted by the authority block, since a
-bearer can attenuate its own token as often as it likes; past it a request is refused with 429,
-not held.  A record that is done with — decided, withdrawn or expired — is deleted
+bearer can attenuate its own token as often as it likes — and, separately, for one identity,
+whose requests outlive each of its tokens and would otherwise add up over its rotations; past
+either a request is refused with 429, not held.  A record that is done with — decided, withdrawn or expired — is deleted
 `approvals.retention` (7 days) after it was decided or expired, and the deletion audited
 (`purged`).  Beside each record is a small `<id>.meta` with its status, times, owner and digest,
 so that holding, listing and purging read only those, never the requests and their bodies.
@@ -205,8 +207,8 @@ pending ──tap: approve──▶ approved ──sent──▶ executed   (the
    │                                                       the origin could not be reached)
    ├──tap: deny────────────▶ denied
    ├──the bearer withdraws─▶ withdrawn
-   ├──its token is revoked,─▶ withdrawn  (the reason in `result.error`)
-   │  or past its expiry
+   ├──no valid token left ──▶ withdrawn  (the reason in `result.error`)
+   │  to send it with
    └──ttl passes───────────▶ expired
 ```
 
@@ -217,7 +219,8 @@ pending ──tap: approve──▶ approved ──sent──▶ executed   (the
    denial, a withdrawal or the expiry, all read something other than `pending` and are refused
    (409).  `approved` is written before anything is sent.
 3. The stored request is **decided again**, from scratch, as `forward` would decide it now: the
-   token as it is (revoked or expired since: not sent), the grant as it is (changed to refuse it:
+   token as it is — or, once that token is revoked or expired, the identity's current token, as
+   below (no valid token of the identity: not sent) — the grant as it is (changed to refuse it:
    not sent), the time now.  The decision must be `approve` — then `release` (§4) — or `allow`.
 4. The credential is attached by the same `attachCredential` as `forward`'s, the request is sent
    once on a fresh connection with its whole body and a `Content-Length`, and the answer is kept,
@@ -231,23 +234,60 @@ on its next start (`Approval.recoverInterrupted`) it is marked `failed` with the
 whether the origin acted on it is unknown, and saying so is better than sending it twice.
 
 **Expiry** is lazy: a pending record past `approvals.ttl` (24 h) is marked `expired`, and
-audited, the first time anything looks at it.
+audited, the first time anything looks at it — however many tokens of its identity are valid.
 
-**A dead token's requests do not wait.**  A record keeps the token that made it, and the
-token's own expiry (the earliest `time` check of its blocks, as kleis writes them).  Once that
-token is revoked — any of its revocation ids is on the list — or past that expiry, no tap could
-send the request: step 3 would refuse it.  So it is not left `pending` for the rest of its ttl,
-to be shown to an approver, copied into an inbox, and fail when tapped: it becomes `withdrawn`,
-with `this request's token has been revoked` (or `… has expired`) as its result's error, and an
-audited `withdrawn` event.  The daemon does this when it sees the revocation — `POST
-/.kleis/v1/revoke`, a change to the revocation list on disk (`kleis token revoke`), its own
-start — and, for whatever that misses, the first time anything looks at the record: the page,
-a tap, the bearer's API, the next hold.  The page shows the reason and offers no tap; a tap is
-refused (409) with it.  `kleis approval list` shows such a record as `withdrawn`, with the
-reason, as soon as the token is on the list; it writes nothing (only the daemon writes
-records), and the daemon writes it down the next time it looks.  `withdrawn` rather than a
-status of its own, so that whatever already reads the statuses — an inbox that mirrors pending
-requests — takes it for what it is: done, and nobody's to decide.
+**Bound to the identity, not the token.**  A bearer's token is replaced — rotated — often, the
+old one revoked, and an approver may not tap within one token's lifetime: the operations
+identity's tokens live a few hours, and a request held late in one would otherwise die with it.
+So a request held by a token with an *identity* (below: an unattenuated token whose bearer was
+named) is bound to the identity and to the grant that held it.  It waits until its own expiry,
+`approvals.ttl`, while any token of the identity is valid; whether one is, kleis reads from what
+it issued: every token it mints is recorded with its identity (`$data/issued/<id>.json`, and
+`$data/issued/identities/<identity>` lists them), and the identity has a valid token while one of
+those is neither revoked nor past its expiry (`Token.liveRecordOf?`).
+
+When it is approved and the token that held it is still valid, it is decided with that token.
+Once that token is revoked or expired, it is decided as the identity's current token would decide
+it: the stored token's authority block — every fact, grant, rule and check — without its expiry
+check (`Token.withoutExpiry`), which is exactly what the identity is the digest of, so any token
+of the identity decides alike; the stored token's own revocation set aside, since a token of the
+identity was found valid against the revocations in force now; and with the facts the current
+token remembered (`on_success`).  A token of another identity never speaks for it: the record's
+identity must be the stored token's own, or it is not sent.  The grant is the one the record
+names, as it is now — narrowed since to refuse the request, it is not sent.  And the approver has
+approved exactly what is sent: the tap is over the digest of the stored request (§4), which no
+part of this changes.
+
+The expiry is `approvals.ttl`, 24 hours unless configured, the same as before.  Before, a request
+was in effect bound to its token's lifetime as well — withdrawn once the token expired or was
+revoked, whichever came first — which for a token of a few hours was the real limit.  It is now
+the ttl alone for a request bound to an identity.  It is not made the shorter of the two, which
+would put back what this is for, nor longer: a held request waits for a person, and after a day
+the asker had better ask again.
+
+**A request that can never be sent does not wait.**  Once no token could send it — for a request
+bound to an identity, once no token of the identity is valid: every one revoked or expired; for
+one whose token has no identity, once that token is revoked or past its own expiry — step 3 would
+refuse it.  So it is not left `pending` for the rest of its ttl, to be shown to an approver,
+copied into an inbox, and fail when tapped: it becomes `withdrawn`, with `this request's token has
+been revoked` (or `… has expired`) as its result's error — followed, for one bound to an
+identity, by `, and no other token of the same identity is valid` — and an audited `withdrawn`
+event.  The daemon does this when it sees the revocation — `POST /.kleis/v1/revoke`, a change to
+the revocation list on disk (`kleis token revoke`), its own start — and, for whatever that misses,
+the first time anything looks at the record: the page, a tap, the bearer's API, the next hold.
+The page shows the reason and offers no tap; a tap is refused (409) with it.  An issuer that
+rotates a token should therefore issue the new one before it revokes the old: revoked first, the
+identity has no valid token for that moment, and what it held is withdrawn.  If the identity
+loses its last valid token between the tap and the send, the request is `failed`, with the same
+reason, and not sent.  `kleis approval list` shows such a record as `withdrawn`, with the reason,
+as soon as the token is on the list; it writes nothing (only the daemon writes records), and the
+daemon writes it down the next time it looks.  `withdrawn` rather than a status of its own, so
+that whatever already reads the statuses — an inbox that mirrors pending requests — takes it for
+what it is: done, and nobody's to decide.
+
+A token issued before identities were recorded has no record of its identity, and is not found
+as the identity's valid token; a request it held waits while it is itself valid, and after that
+while a token of its identity issued since is.
 
 The bearer polls `GET /.kleis/v1/approvals/<id>` with its token (or lists `GET
 /.kleis/v1/approvals`), and may withdraw a pending one with `DELETE`.  Only the token that made
@@ -359,8 +399,8 @@ fields — `id`, `event`, `digest`, and for a person's decision `by` (the key's 
 | `approved`, `denied` | a tap; who, with which key |
 | `refused-tap` | a tap that did not verify, and why (at most 20 a minute) |
 | `executed` | sent; the origin's status, the credential and its fingerprint |
-| `failed` | approved and not sent (decided again and refused, the token revoked, the origin unreachable, the daemon stopped mid-send) |
-| `withdrawn`, `expired` | the bearer withdrew it, or its token was revoked or expired (the outcome says which); nobody decided in time |
+| `failed` | approved and not sent (decided again and refused, no valid token of its identity left, the origin unreachable, the daemon stopped mid-send) |
+| `withdrawn`, `expired` | the bearer withdrew it, or no valid token was left to send it with (the outcome says why); nobody decided in time |
 | `purged` | the record was deleted after the retention period |
 | `enrolled` | a key was enrolled, by name |
 
@@ -372,10 +412,10 @@ A record without an approval renders exactly as before, so old logs still verify
 [approvals]
 origin   = "https://kleis.example.org"    # where the page is, as the browser sees it
 rp_id    = "kleis.example.org"            # default: the origin's host
-ttl      = "24h"
+ttl      = "24h"                          # how long a held request waits, whatever its token's lifetime (§5)
 max_body   = 10485760
 max_result = 1048576
-max_pending = 32                          # waiting at once, per token and what is derived from it
+max_pending = 32                          # waiting at once, per token and what is derived from it, and per identity
 retention  = "7d"                         # how long a decided or expired record is kept
 require_user_verification = false         # true: a PIN or fingerprint as well as a touch
 allow_synced_keys = false

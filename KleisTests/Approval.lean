@@ -337,7 +337,9 @@ def revokedHoldTests (ctx : Proxy.Context) (key : Key) (port : Nat) (seen : IO.R
   Proxy.voidDeadApprovals ctx (← Approval.listMeta) (← Store.now)
   let some hp ← Approval.load? idP | check "still stored" false
   checkEq "a request whose token is revoked is withdrawn" hp.status.name "withdrawn"
-  checkEq "and says why" (hp.result.bind (·.error)) (some Approval.tokenRevoked)
+  -- These tokens were never recorded as issued, so their identity has no other valid token
+  -- (`rotationTests` has the identity outlive the token).
+  checkEq "and says why" (hp.result.bind (·.error)) (some (Approval.identityGone Approval.tokenRevoked))
   checkEq "a decided one is unaffected" (← status idQ) (some "denied")
   check "and keeps no such reason" ((← Approval.load? idQ).bind (·.result)).isNone
   let listed ← api new "GET" "/.kleis/v1/approvals"
@@ -362,7 +364,7 @@ def revokedHoldTests (ctx : Proxy.Context) (key : Key) (port : Nat) (seen : IO.R
   ctx.revocations.set { ids := hp.revocationIds ++ hl.revocationIds }
   checkEq "the CLI's view, which writes nothing, has it withdrawn"
     (let (st, why) := hl.standing (← ctx.revocations.get).ids (← Store.now); (st.name, why))
-    ("withdrawn", some Approval.tokenRevoked)
+    ("withdrawn", some (Approval.identityGone Approval.tokenRevoked))
   checkEq "the record is still pending until the daemon looks" (← status idL) (some "pending")
   check "the page, opened, says it is revoked" (has (← pageOf idL) "token has been revoked")
   checkEq "and that look withdrew it" (← status idL) (some "withdrawn")
@@ -374,7 +376,7 @@ def revokedHoldTests (ctx : Proxy.Context) (key : Key) (port : Nat) (seen : IO.R
   let _ ← Approval.transition idX fun h => .ok { h with tokenExpires := some (now - 1) }
   let some hx ← Proxy.current ctx idX | check "stored" false
   checkEq "a request whose token has expired is withdrawn" hx.status.name "withdrawn"
-  checkEq "and says so" (hx.result.bind (·.error)) (some Approval.tokenExpired)
+  checkEq "and says so" (hx.result.bind (·.error)) (some (Approval.identityGone Approval.tokenExpired))
   checkEq "none of these reached the origin"
     ((← seen.get).filter (·.startsWith "POST /send")).length sendsBefore
 
@@ -473,6 +475,204 @@ def redecidedTests (ctx : Proxy.Context) (key : Key) (port : Nat) (seen : IO.Ref
     | .obj fs => .obj (("action", .str "approve") :: fs) | j => j) "127.0.0.1"
   checkEq "a request its grant refuses since is not sent" (af.str? "status") (some "failed")
   checkEq "and the origin never saw it" ((← seen.get).filter (·.startsWith "POST /send")).length 1
+
+/-- A token for the local grant, issued and recorded as the daemon records what it mints
+(`Token.recordIssued`, with the token's identity), so that the identity is known to have a valid
+token while this one is. -/
+private def recordedToken (bearer : String) (issued : Nat) (lifetime : Nat := 3600) :
+    IO Biscuit := do
+  let (t, r) ← IO.ofExcept (Token.issue (fixedKey 7)
+    { grants := ["local"], bearer, lifetime } issued (← Store.randomBytes 32 >>= fun b =>
+      IO.ofExcept ((PrivateKey.ofBytes .ed25519 b).mapError (·.toString))))
+  Token.recordIssued { r with identity := Token.ownIdentity? t }
+  return t
+
+/-- Held requests are bound to the identity and the grant, not to the token: they survive the
+token's rotation until their own expiry, are decided again as the identity's current token and
+grant would decide them, and die with the identity. -/
+def rotationTests (ctx : Proxy.Context) (key : Key) (port : Nat) (seen : IO.Ref (List String)) :
+    IO Unit := do
+  group "approvals: held requests outlive the token's rotation, not the identity"
+  let originUrl := ctx.config.approvalOrigin
+  let input ← IO.mkRef ByteArray.empty
+  let api (t : Biscuit) (method path : String) : IO String := do
+    let out ← IO.mkRef ByteArray.empty
+    Proxy.handleApprovalApi ctx (Net.Stream.ofBuffers input out) method path t
+    return Kleis.Bytes.toStringLossy (← out.get)
+  let pageOf (id : String) : IO String := do
+    let out ← IO.mkRef ByteArray.empty
+    Proxy.handleApprovalUi ctx (Net.Stream.ofBuffers input out)
+      { method := "GET", target := s!"/.kleis/approve/{id}", version := "HTTP/1.1"
+        headers := #[], framing := .empty } ByteArray.empty "127.0.0.1"
+    return Kleis.Bytes.toStringLossy (← out.get)
+  let has (s part : String) : Bool := (s.splitOn part).length > 1
+  let status (id : String) : IO (Option String) := return (← Approval.load? id).map (·.status.name)
+  let sends : IO Nat := return ((← seen.get).filter (·.startsWith "POST /send")).length
+  let sentTo (who : String) : IO Nat :=
+    return ((← seen.get).filter fun s => s.startsWith "POST /send" && has s who).length
+  let tap (c : Proxy.Context) (id : String) : IO (Nat × Json) := do
+    let some h ← Approval.load? id | return (404, .null)
+    let a ← key.assert (Approval.challenge id .approve (Approval.digest h.request)) originUrl "localhost"
+    Proxy.decide c id (asTap "approve" a) "127.0.0.1"
+  let revoke (t : Biscuit) : IO Unit := do
+    let ids := (Biscuit.revocationIdentifiers t).map Bytes.toHex
+    ctx.revocations.modify fun r => { r with ids := r.ids ++ ids }
+    Proxy.voidDeadApprovals ctx (← Approval.listMeta) (← Store.now)
+  -- Bearers of their own, each run: the issued records outlive a run, as the test home does.
+  let run ← Store.randomId 4
+  let now ← Store.now
+
+  checkEq "a held request still expires by `approvals.ttl`, 24 hours unless configured"
+    (default : Config).approvals.ttl 86400
+  let first ← recordedToken s!"ops-{run}" now
+  let identity := Token.ownIdentity? first
+  let firstRecord ← Token.findIssuedExactly?
+    (((Biscuit.revocationIdentifiers first).head?.map Bytes.toHex).getD "")
+  check "an issued token's record keeps its identity"
+    (firstRecord.bind (·.identity) == identity && identity.isSome)
+
+  -- Rotation between hold and tap: the next token is issued, the first revoked; the request
+  -- waits, and is sent, once, when approved.
+  let some idA := approvalIdOf (← through ctx first port "/send" "{\"to\": [\"rot-a@example.org\"]}")
+    | check "a request of the first token is held" false
+  let some ha ← Approval.load? idA | check "stored" false
+  checkEq "bound to the identity" ha.identity identity
+  checkEq "and to the grant" ha.grant "local"
+  let second ← recordedToken s!"ops-{run}" (now + 1)
+  revoke first
+  checkEq "the first token revoked, the next valid: the request still waits" (← status idA) (some "pending")
+  check "the page still offers a tap" (has (← pageOf idA) "Approve with security key")
+  check "the next token sees it pending"
+    (has (← api second "GET" s!"/.kleis/v1/approvals/{idA}") "\"status\": \"pending\"")
+  let revokedNow := (← ctx.revocations.get).ids
+  let live ← Token.liveRecordOf? identity.get! revokedNow now
+  checkEq "a valid token of the identity is found, the next one"
+    (live.map (·.revocationIds)) (some ((Biscuit.revocationIdentifiers second).map Bytes.toHex))
+  checkEq "the CLI's view agrees"
+    ((← Approval.load? idA).map fun h => (h.standing revokedNow now live.isSome).1.name)
+    (some "pending")
+  let before ← sends
+  let (sa, aa) ← tap ctx idA
+  checkEq "approved after the rotation, it is sent" (sa, aa.str? "status") (200, some "executed")
+  checkEq "once" (← sends) (before + 1)
+  checkEq "the request as it was held" (← sentTo "rot-a@example.org") 1
+  let (sa2, _) ← tap ctx idA
+  checkEq "a second tap on a sent request is refused" sa2 409
+  checkEq "and sends nothing" (← sends) (before + 1)
+  let again ← Proxy.decide ctx idA (asTap "approve"
+    (← key.assert (Approval.challenge idA .approve (Approval.digest ha.request)) originUrl "localhost"))
+    "127.0.0.1"
+  checkEq "nor does replaying the approval" again.1 409
+  checkEq "still sent once" (← sentTo "rot-a@example.org") 1
+
+  -- The same identity sending the same bytes again gets the earlier approval back.
+  let some idD := approvalIdOf (← through ctx second port "/send" "{\"to\": [\"rot-d@example.org\"]}")
+    | check "a request of the next token is held" false
+  let third ← recordedToken s!"ops-{run}" (now + 2)
+  checkEq "the same bytes from the identity's next token are the same approval"
+    (approvalIdOf (← through ctx third port "/send" "{\"to\": [\"rot-d@example.org\"]}")) (some idD)
+
+  -- A token past its own expiry, rotated: decided as the identity's current token, whose own
+  -- expiry has not passed.
+  let brief ← recordedToken s!"ops-{run}" now (lifetime := 2)
+  let some idB := approvalIdOf (← through ctx brief port "/send" "{\"to\": [\"rot-b@example.org\"]}")
+    | check "a request of a short-lived token is held" false
+  IO.sleep 3000
+  checkEq "its token has expired, the identity has another: it waits" (← (Proxy.current ctx idB) >>= fun h => pure (h.map (·.status.name))) (some "pending")
+  let (sb, ab) ← tap ctx idB
+  checkEq "and approved, it is sent" (sb, ab.str? "status") (200, some "executed")
+  checkEq "once" (← sentTo "rot-b@example.org") 1
+
+  -- The grant narrowed between hold and tap, after a rotation: not sent, and both sides told.
+  let some idN := approvalIdOf (← through ctx second port "/send" "{\"to\": [\"rot-n@example.org\"]}")
+    | check "another request is held" false
+  revoke second
+  checkEq "rotated, it waits" (← status idN) (some "pending")
+  let refusing ← IO.ofExcept (Policy.Grant.ofToml (localGrant.replace "approve if operation(\"send\");\n" ""))
+  let narrowed : Proxy.Context := { ctx with
+    registry := ← IO.mkRef { (← ctx.registry.get) with grants := #[refusing] } }
+  let (sn, an) ← tap narrowed idN
+  checkEq "approved under a grant that no longer admits it, it fails" (sn, an.str? "status") (200, some "failed")
+  check "saying why" (has (((an.field? "result").bind (·.str? "error")).getD "") "refused")
+  checkEq "and is not sent" (← sentTo "rot-n@example.org") 0
+  let polled ← api third "GET" s!"/.kleis/v1/approvals/{idN}"
+  check "the asker's current token reads that it failed, and why"
+    (has polled "\"status\": \"failed\"" && has polled "refused")
+  check "and so does the page" (has (← pageOf idN) "failed</span>: ")
+
+  -- Its own expiry still ends it, rotation or not.
+  let some idE := approvalIdOf (← through ctx third port "/send" "{\"to\": [\"rot-e@example.org\"]}")
+    | check "a request to expire is held" false
+  let _ ← Approval.transition idE fun h => .ok { h with expires := h.created }
+  checkEq "past its own expiry it is expired" ((← Proxy.current ctx idE).map (·.status.name)) (some "expired")
+  checkEq "and a tap is refused" (← tap ctx idE).1 409
+  checkEq "nothing sent" (← sentTo "rot-e@example.org") 0
+
+  -- Revocation of the identity between hold and tap: every token of it revoked, the request dies.
+  let some idR := approvalIdOf (← through ctx third port "/send" "{\"to\": [\"rot-r@example.org\"]}")
+    | check "a request to revoke is held" false
+  revoke third
+  revoke brief
+  let some hr ← Approval.load? idR | check "stored" false
+  checkEq "with no valid token of its identity left, it is withdrawn" hr.status.name "withdrawn"
+  checkEq "saying why" (hr.result.bind (·.error)) (some (Approval.identityGone Approval.tokenRevoked))
+  check "the page says so" (has (← pageOf idR) "no other token of the same identity is valid")
+  let (sr, ar) ← tap ctx idR
+  checkEq "a tap is refused" sr 409
+  check "saying why" (has ((ar.str? "error").getD "") "no other token of the same identity")
+  checkEq "nothing sent" (← sentTo "rot-r@example.org") 0
+
+  -- And at send time: the identity revoked after the tap's record moved to `approved`, just
+  -- before the request would go, and it is not sent.
+  let late ← recordedToken s!"late-{run}" now
+  let some idL := approvalIdOf (← through ctx late port "/send" "{\"to\": [\"rot-l@example.org\"]}")
+    | check "a request of another identity is held" false
+  let some hl ← Approval.load? idL | check "stored" false
+  let confirm : IO Approval.Confirmed := do
+    let a ← key.assert (Approval.challenge idL .approve (Approval.digest hl.request)) originUrl "localhost"
+    let field (k : String) : Bytes := ((a.str? k) >>= Base64.decodeUrl?).getD ByteArray.empty
+    match Approval.confirm (Proxy.relyingParty ctx) (← Approval.loadApprovers) idL .approve
+        (Approval.digest hl.request)
+        { credentialId := field "credential_id", clientDataJSON := field "client_data"
+          authenticatorData := field "authenticator_data", signature := field "signature"
+          userHandle := none } with
+    | .ok (c, approver) => do
+      Approval.updateApprover approver
+      pure c
+    | .error e => throw (IO.userError e)
+  let confirmed ← confirm
+  let some (.ok approved) ← Approval.transition idL fun h => .ok { h with status := .approved }
+    | check "moved to approved" false
+  ctx.revocations.modify fun r => { r with ids := r.ids ++ hl.revocationIds }
+  let done ← Proxy.execute ctx approved confirmed
+  checkEq "the identity gone at send time, it fails" done.status.name "failed"
+  checkEq "saying why" (done.result.bind (·.error)) (some (Approval.identityGone Approval.tokenRevoked))
+  checkEq "and is not sent" (← sentTo "rot-l@example.org") 0
+
+  -- Another identity's valid token never speaks for a request: a record that names an identity
+  -- its own token is not of is not sent, whatever that identity may do.
+  let mine ← recordedToken s!"mine-{run}" now
+  let theirs ← recordedToken s!"theirs-{run}" now
+  let some idO := approvalIdOf (← through ctx mine port "/send" "{\"to\": [\"rot-o@example.org\"]}")
+    | check "a request of yet another identity is held" false
+  revoke mine
+  checkEq "its identity revoked, it is withdrawn, though another identity has a valid token"
+    (← status idO) (some "withdrawn")
+  let some idX := approvalIdOf (← through ctx theirs port "/send" "{\"to\": [\"rot-x@example.org\"]}")
+    | check "their request is held" false
+  let mine2 ← recordedToken s!"mine2-{run}" now
+  let some idY := approvalIdOf (← through ctx mine2 port "/send" "{\"to\": [\"rot-y@example.org\"]}")
+    | check "and another of a fresh identity" false
+  let _ ← Approval.transition idY fun h => .ok { h with identity := Token.ownIdentity? theirs }
+  revoke mine2
+  checkEq "filed under their identity, its own token revoked, it still waits"
+    (← status idY) (some "pending")
+  let (sy, ay) ← tap ctx idY
+  checkEq "but approved, it is not sent with their grant" (sy, ay.str? "status") (200, some "failed")
+  check "saying why" (has (((ay.field? "result").bind (·.str? "error")).getD "") "not of the identity")
+  checkEq "nothing sent" (← sentTo "rot-y@example.org") 0
+  checkEq "and theirs is untouched" (← status idX) (some "pending")
+  ctx.revocations.set { ids := [] }
 
 def approvalTests : IO Unit := do
   group "approvals: the `approve` effect"
@@ -872,6 +1072,7 @@ spec plain
     redecidedTests ctx key port seen token
     revokedHoldTests ctx key port seen
     issuerIdentityTests ctx port
+    rotationTests ctx key port seen
 
     -- The audit log has the story.
     let log := (← Store.read? (← Dirs.auditLog)).getD ""
