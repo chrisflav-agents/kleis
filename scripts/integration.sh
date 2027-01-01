@@ -401,6 +401,20 @@ for _ in $(seq 20); do
 done
 [ "$CODE" = "403" ] && grep -q revoked "$WORK/body"; check $? "a revoked token is refused" "got $CODE: $(cat "$WORK/body")"
 
+# Revoked as compromised: revoked, and listed with the reason.
+STOLEN_TOKEN="$("$KLEIS" token issue --grant echo-only --bearer ci@stolen --ttl 1h)"
+STOLEN_REV="$("$KLEIS" token inspect --token "$STOLEN_TOKEN" | sed -n '/revocation ids:/{n;p}' | tr -d ' ')"
+OUT="$("$KLEIS" token revoke "$STOLEN_REV" --compromised --reason "left in a log")"
+echo "$OUT" | grep -q 'as compromised (left in a log)'; check $? "revoke a token as compromised" "$OUT"
+grep -q "^$STOLEN_REV	left in a log\$" "$KLEIS_HOME/data/compromised" && grep -qx "$STOLEN_REV" "$KLEIS_HOME/data/revoked"
+check $? "it is revoked and listed as compromised, with the reason" "$(cat "$KLEIS_HOME/data/compromised" 2>&1)"
+for _ in $(seq 20); do
+  CODE="$(curl -s -o "$WORK/body" -w '%{http_code}' -H "Proxy-Authorization: Bearer $STOLEN_TOKEN" "$BASE/echo")"
+  [ "$CODE" = "403" ] && break
+  sleep 0.5
+done
+[ "$CODE" = "403" ]; check $? "a token revoked as compromised is refused" "got $CODE: $(cat "$WORK/body")"
+
 echo
 echo "== interception: real https URLs through CONNECT"
 # A separate origin, over TLS, with a certificate of its own.  The proxy
