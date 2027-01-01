@@ -453,11 +453,14 @@ in force now. -/
 def identityLive (ctx : Context) (now : Nat) (identity : String) : IO Bool := do
   return (← Token.liveRecordOf? identity (← ctx.revocations.get).ids now).isSome
 
-/-- Withdraw a held request that can never be sent — its token revoked or past its own expiry,
-and, for one bound to an identity, no other token of the identity valid either — if it is
+/-- Withdraw a held request that can never be sent — its token revoked as compromised, or revoked
+or past its own expiry and, for one bound to an identity, no other token of the identity valid
+either — if it is
 pending (`Approval.voidIfDead`), and audit that once.  The record as it now stands. -/
 def voidIfDead (ctx : Context) (id : String) (now : Nat) : IO (Option Approval.Held) := do
-  match ← Approval.voidIfDead id (← ctx.revocations.get).ids now (identityLive ctx now) with
+  let revocations ← ctx.revocations.get
+  match ← Approval.voidIfDead id revocations.ids now (identityLive ctx now)
+      revocations.compromised with
   | none => return none
   | some (h, justVoided) =>
     if justVoided && ctx.config.audit then
@@ -471,19 +474,23 @@ could never send it.  Reading a record does the same for that record (`Proxy.cur
 this misses is withdrawn the first time anything looks at it.  Whether an identity has a valid
 token is looked up once per identity. -/
 def voidDeadApprovals (ctx : Context) (metas : List Approval.Meta) (now : Nat) : IO Unit := do
-  let revoked := (← ctx.revocations.get).ids
+  let revocations ← ctx.revocations.get
+  let revoked := revocations.ids
+  let compromised := revocations.compromised
   let mut known : List (String × Bool) := []
   for m in metas do
-    if m.status == .pending && now < m.expires && (m.ownTokenDead? revoked now).isSome then
-      let live ← match m.identity with
-        | none => pure false
-        | some i => match known.lookup i with
+    if m.status == .pending && now < m.expires &&
+        (m.ownTokenDead? revoked now compromised).isSome then
+      -- Revoked as compromised, it is withdrawn whatever the identity has.
+      let live ← match m.identity, m.compromisedWhy? compromised with
+        | none, _ | _, some _ => pure false
+        | some i, none => match known.lookup i with
           | some b => pure b
           | none => do
             let b ← identityLive ctx now i
             known := (i, b) :: known
             pure b
-      if (m.deadToken? revoked now live).isSome then
+      if (m.deadToken? revoked now live compromised).isSome then
         try discard (voidIfDead ctx m.id now) catch _ => pure ()
 
 /-- Hold a request an `approve` policy matched: read the rest of its body, keep it whole with

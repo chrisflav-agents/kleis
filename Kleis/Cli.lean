@@ -334,16 +334,29 @@ def cmdToken (args : Args) : IO Unit := do
         for c in block.checks do
           say (Datalog.printCheck symbols c ++ ";")
   | some "revoke" =>
-    let some needle := args.at? 2 | die "usage: kleis token revoke <revocation-id>"
+    let some needle := args.at? 2
+      | die "usage: kleis token revoke <revocation-id> [--compromised] [--reason <text>]"
+    -- `--compromised`, `--compromised <reason>` or `--reason <reason>`: revoked as compromised,
+    -- which withdraws what the token held for approval too (`Token.revokeCompromised`).
+    let reason := (args.opt? "reason").orElse fun _ => args.opt? "compromised"
+    let compromised := args.flag "compromised" || reason.isSome
+    let revoke (ids : List String) : IO Unit :=
+      if compromised then Token.revokeCompromised ids (reason.getD "") else Token.revoke ids
     let issued ← Token.listIssued
     match Token.findIssued? issued needle with
     | some r => do
-      Token.revoke r.revocationIds
+      revoke r.revocationIds
       say s!"revoked the token issued to `{r.bearer}` under `{r.grantLabel}`"
       say "every attenuation derived from it is revoked with it"
     | none => do
-      Token.revoke [needle]
+      revoke [needle]
       say s!"revoked `{needle}` (no issue record found; the identifier is listed anyway)"
+    if compromised then
+      say s!"as compromised ({Token.compromiseReason (reason.getD "")}): the requests it held \
+        for approval are withdrawn, whichever other token of its identity is valid"
+    else
+      say "requests it held for approval wait on while another token of its identity is valid; \
+        if it was stolen, revoke it again with --compromised"
   | _ =>
     let now ← Store.now
     for r in ← Token.listIssued do
@@ -405,15 +418,19 @@ def cmdApproval (args : Args) : IO Unit := do
   let config ← loadConfig
   let now ← Store.now
   -- As the daemon would find it now; the daemon writes that down the next time it looks.
-  let revoked := (← Token.loadRevocations).ids
+  let revocations ← Token.loadRevocations
+  let revoked := revocations.ids
+  let compromised := revocations.compromised
   -- Whether a record bound to an identity still has a valid token of it, for those whose own
-  -- token is dead.
+  -- token is dead (and not revoked as compromised, which nothing else sends).
   let live (h : Approval.Held) : IO Bool :=
-    match h.status == .pending, h.meta.ownTokenDead? revoked now, h.identity with
-    | true, some _, some i => return (← Token.liveRecordOf? i revoked now).isSome
+    match h.status == .pending, h.meta.ownTokenDead? revoked now compromised, h.identity with
+    | true, some _, some i => do
+      if (h.meta.compromisedWhy? compromised).isSome then return false
+      return (← Token.liveRecordOf? i revoked now).isSome
     | _, _, _ => return false
   let standing (h : Approval.Held) : IO (Approval.Status × Option String) := do
-    return h.standing revoked now (← live h)
+    return h.standing revoked now (← live h) compromised
   let shown (h : Approval.Held) : IO String := do return (← standing h).1.name
   let why (h : Approval.Held) : IO String := do
     match ← standing h with
@@ -548,7 +565,7 @@ usage:
                     [--fact '<datalog fact>']…
   kleis token attenuate --check '<datalog>' [--token <t|@file|->]
   kleis token inspect [--token <t|@file|->]
-  kleis token list | revoke <revocation-id>
+  kleis token list | revoke <revocation-id> [--compromised] [--reason <text>]
 
   kleis issuer list | token <name> [--ttl 90d]
 

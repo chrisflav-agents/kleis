@@ -116,10 +116,24 @@ def tokenRevoked : String := "this request's token has been revoked"
 /-- What a request withdrawn because its token expired says, as its result's error. -/
 def tokenExpired : String := "this request's token has expired"
 
-/-- Whether the token that made a pending record is dead: revoked — any of its revocation ids is
-in `revoked` — or past its own expiry.  Why, if it is. -/
-def Meta.ownTokenDead? (m : Meta) (revoked : List String) (now : Nat) : Option String :=
-  if m.revocationIds.any revoked.contains then some tokenRevoked
+/-- What a request withdrawn because its token was revoked as compromised says, as its result's
+error, with the reason given (`Token.revokeCompromised`). -/
+def tokenCompromised (reason : String) : String :=
+  s!"this request's token has been revoked as compromised: {reason}"
+
+/-- Whether the token that made a record was revoked as compromised — any of its revocation ids
+is listed in `compromised` (`Token.Revocations.compromised`), so an attenuation of such a token
+is too — and why, if it was. -/
+def Meta.compromisedWhy? (m : Meta) (compromised : List (String × String)) : Option String :=
+  (compromised.find? fun (id, _) => m.revocationIds.contains id).map (tokenCompromised ·.2)
+
+/-- Whether the token that made a pending record is dead: revoked as compromised
+(`compromisedWhy?`), revoked — any of its revocation ids is in `revoked` — or past its own
+expiry.  Why, if it is. -/
+def Meta.ownTokenDead? (m : Meta) (revoked : List String) (now : Nat)
+    (compromised : List (String × String) := []) : Option String :=
+  if let some why := m.compromisedWhy? compromised then some why
+  else if m.revocationIds.any revoked.contains then some tokenRevoked
   else match m.tokenExpires with
     | some t => if now ≥ t then some tokenExpired else none
     | none => none
@@ -140,22 +154,28 @@ Only once no token of the identity is valid can it never be sent.
 A record made by a token without one — attenuated, or with an unnamed bearer — is bound to that
 token, and can never be sent once the token is revoked or past its own expiry
 (`ownTokenDead?`).  Either way a tap would decide it again and refuse it, so it does not wait
-for one. -/
+for one.
+
+A record whose token was revoked as compromised (`compromised`, `compromisedWhy?`) can never be
+sent either, bound to an identity or not: whoever holds the token is not known to be whoever the
+identity stands for, and what it asked for is not asked for by them. -/
 def Meta.deadToken? (m : Meta) (revoked : List String) (now : Nat)
-    (identityLive : Bool := false) : Option String :=
-  match m.ownTokenDead? revoked now, m.identity with
-  | none, _ => none
-  | some why, none => some why
-  | some why, some _ => if identityLive then none else some (identityGone why)
+    (identityLive : Bool := false) (compromised : List (String × String) := []) :
+    Option String :=
+  if let some why := m.compromisedWhy? compromised then some why
+  else match m.ownTokenDead? revoked now, m.identity with
+    | none, _ => none
+    | some why, none => some why
+    | some why, some _ => if identityLive then none else some (identityGone why)
 
 /-- Where a record stands as it is read now, without writing anything: a pending one past its
 time is `expired`, and one that can never be sent (`Meta.deadToken?`) is `withdrawn`, with why.
 For a reader that is not the daemon, which alone writes records (`kleis approval list`). -/
-def Held.standing (h : Held) (revoked : List String) (now : Nat) (identityLive : Bool := false) :
-    Status × Option String :=
+def Held.standing (h : Held) (revoked : List String) (now : Nat) (identityLive : Bool := false)
+    (compromised : List (String × String) := []) : Status × Option String :=
   if h.status != .pending then (h.status, h.result.bind (·.error))
   else if h.expiredAt now then (.expired, none)
-  else match h.meta.deadToken? revoked now identityLive with
+  else match h.meta.deadToken? revoked now identityLive compromised with
     | some why => (.withdrawn, some why)
     | none => (.pending, none)
 
@@ -272,25 +292,33 @@ def expireIfDue (id : String) (now : Nat) : IO (Option (Held × Bool)) := do
 
 /-- A pending record that can never be sent (`Meta.deadToken?`) becomes `withdrawn`, with why as
 its result's error.  `identityLive` is asked, for a record bound to an identity whose own token
-is dead, whether another token of the identity is valid.  One whose own time has passed is left
-to `expireIfDue`.  Returns the record as it now stands, and whether this call withdrew it (so
-the caller audits that once). -/
+is dead, whether another token of the identity is valid; `compromised` lists the tokens revoked
+as compromised, whose records are withdrawn whatever it says.  One whose own time has passed is
+left to `expireIfDue`.  Returns the record as it now stands, and whether this call withdrew it
+(so the caller audits that once). -/
 def voidIfDead (id : String) (revoked : List String) (now : Nat)
-    (identityLive : String → IO Bool := fun _ => pure false) : IO (Option (Held × Bool)) := do
+    (identityLive : String → IO Bool := fun _ => pure false)
+    (compromised : List (String × String) := []) : IO (Option (Held × Bool)) := do
   match ← load? id with
   | none => return none
   | some h =>
     let live (h : Held) : IO Bool :=
-      match h.status == .pending, h.meta.ownTokenDead? revoked now, h.identity with
+      match h.status == .pending, h.meta.ownTokenDead? revoked now compromised, h.identity with
       | true, some _, some i => identityLive i
       | _, _, _ => pure false
     let dead (h : Held) (live : Bool) := if h.status != .pending || h.expiredAt now then none
-      else h.meta.deadToken? revoked now live
+      else h.meta.deadToken? revoked now live compromised
     let isLive ← live h
     if (dead h isLive).isNone then return some (h, false)
     match ← transition id (fun h' =>
-        -- Asked again of the record as the lock finds it; its identity, found without a valid
-        -- token a moment ago, is taken to still have none.
+        -- Asked again of the record as the lock finds it, with its identity taken to have no
+        -- valid token (`false`) rather than looked up again: the step under the lock is pure,
+        -- and `identityLive` found none a moment ago.  This fails safe.  If a token of the
+        -- identity was issued in between, the record is withdrawn anyway, which is what it
+        -- would have been had the lookup come a moment earlier; the bearer asks again.  Taking
+        -- `false` can only withdraw a record, never keep one that is dead: the record as found
+        -- under the lock is withdrawn only if it is still pending, not past its time, and its
+        -- own token is dead.
         match dead h' false with
         | some why => .ok { h' with status := .withdrawn, result := some { error := some why } }
         | none => .error "no longer pending") with
