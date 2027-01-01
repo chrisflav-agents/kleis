@@ -176,6 +176,11 @@ structure IssuedRecord where
   issued : Nat
   /-- When it expires. -/
   expires : Nat
+  /-- The token's identity (`ownIdentity?`), if it has one: what a request it held for
+  approval is bound to, so that the request outlives the token while another token of the same
+  identity is valid (`Kleis.Approval`).  `none` for a token without one, and for a record
+  written before identities were recorded. -/
+  identity : Option String := none
 
 /-- The grants, as one word for a listing. -/
 def IssuedRecord.grantLabel (r : IssuedRecord) : String :=
@@ -189,7 +194,8 @@ def IssuedRecord.toJson (r : IssuedRecord) : Json :=
          ("issued", .num (toString r.issued)), ("expires", .num (toString r.expires))]
         ++ (r.issuedBy.map fun n => ("issued_by", Json.str n)).toList
         ++ (if r.specs.isEmpty then [] else [("specs", .arr (r.specs.map Json.str))])
-        ++ (if r.narrowings.isEmpty then [] else [("narrowings", .arr (r.narrowings.map Json.str))]))
+        ++ (if r.narrowings.isEmpty then [] else [("narrowings", .arr (r.narrowings.map Json.str))])
+        ++ (r.identity.map fun i => ("identity", Json.str i)).toList)
 
 /-- Read an issued record.  A record written before tokens could name more than
 one grant has a single `grant`, which is read as a list of one. -/
@@ -204,7 +210,8 @@ def IssuedRecord.ofJson (j : Json) : Except String IssuedRecord := do
          bearer := (j.str? "bearer").getD ""
          issuedBy := j.str? "issued_by"
          issued := ((j.int? "issued").getD 0).toNat
-         expires := ((j.int? "expires").getD 0).toNat }
+         expires := ((j.int? "expires").getD 0).toNat
+         identity := j.str? "identity" }
 
 /-- Read one ground fact written as datalog: `task_repo("o", "r")`. -/
 def factOfSource (src : String) : Except String Builder.Fact := do
@@ -391,6 +398,23 @@ caller asks with: a token derived from another (`/.kleis/v1/derive`) is a task o
 neither its parent nor its siblings, which share the authority block, may speak for it. -/
 def ownIdentity? (token : Biscuit) : Option String :=
   if (Biscuit.revocationIdentifiers token).length == 1 then identityOf? token else none
+
+/-- What a token of this identity is, whichever of them: the token with the expiry checks of its
+authority block left out — exactly the checks its identity (`identityOf?`) leaves out, and
+nothing else.  For deciding a request held for approval again once the token that asked for it
+was rotated (`Kleis.Proxy.execute`): every other token of the identity has the same facts, rules
+and checks, and differs only in when it stops working, which is told apart by whether one of
+them is valid now (`Kleis.Token.liveRecordOf?`).
+
+This is never a token to hand to anybody: only the decoded blocks change, not what the
+signatures cover, and it is read by the authorizer and nothing else. -/
+def withoutExpiry (token : Biscuit) : Biscuit :=
+  match token.blocks with
+  | authority :: rest =>
+    let keep (c : Datalog.Check) : Bool :=
+      ((Builder.Check.convertFrom token.symbols c).toOption.bind expiryOfCheck?).isNone
+    { token with blocks := { authority with checks := authority.checks.filter keep } :: rest }
+  | [] => token
 
 /-- The text form of a token, as it is pasted into a proxy URL or an
 environment variable. -/

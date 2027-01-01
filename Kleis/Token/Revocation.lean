@@ -53,11 +53,26 @@ def revoke (ids : List String) : IO Unit := do
     if !existing.ids.contains id then
       Store.appendLine path id
 
-/-- Record that a token was issued, so it can be listed and revoked later. -/
+/-- Whether a string is an identity as `identityOf?` writes it: 64 lowercase hexadecimal digits.
+Checked before one is made into a path. -/
+def validIdentity (i : String) : Bool :=
+  i.length == 64 && i.all fun c => ('0' ≤ c && c ≤ '9') || ('a' ≤ c && c ≤ 'f')
+
+/-- The file listing the tokens issued under an identity, by their first revocation id, one per
+line: so that finding whether an identity still has a valid token reads the records of that
+identity's tokens and not every token ever issued. -/
+def identityIndexOf (identity : String) : IO System.FilePath := do
+  return (← Dirs.issued) / "identities" / identity
+
+/-- Record that a token was issued, so it can be listed and revoked later — and, if it has an
+identity, under that identity. -/
 def recordIssued (r : IssuedRecord) : IO Unit := do
   let dir ← Dirs.issued
   let name := (r.revocationIds.headD "unknown")
   Store.writeSecret (dir / s!"{name}.json") (Bytes.ofString (Json.render r.toJson))
+  if let some i := r.identity then
+    if validIdentity i && !r.revocationIds.isEmpty then
+      Store.appendLine (← identityIndexOf i) name
 
 /-- Every token that was issued and has not been forgotten. -/
 def listIssued : IO (Array IssuedRecord) := do
@@ -82,6 +97,28 @@ def findIssuedExactly? (id : String) : IO (Option IssuedRecord) := do
         if let .ok r := IssuedRecord.ofJson j then
           if r.revocationIds.contains id then return some r
   return (← listIssued).find? (·.revocationIds.contains id)
+
+/-- A token of this identity that is valid now — issued by kleis, recorded with this identity,
+not revoked and not past its expiry — the one that lasts longest if there are several.  `none`
+if there is none: every token of the identity has been revoked or has expired, and whoever it
+stood for holds no token any more.  A token issued before identities were recorded is not
+found here. -/
+def liveRecordOf? (identity : String) (revoked : List String) (now : Nat) :
+    IO (Option IssuedRecord) := do
+  if !validIdentity identity then return none
+  let some text ← Store.read? (← identityIndexOf identity) | return none
+  let revokedSet : Std.HashSet String := revoked.foldl (·.insert ·) {}
+  let mut best : Option IssuedRecord := none
+  for id in ((text.splitOn "\n").map Str.trim).filter (!·.isEmpty) do
+    -- The record's own file, not `findIssuedExactly?`: that falls back to reading every record
+    -- when a file is missing.
+    if !id.all Char.isHexDigit then continue
+    let some rt ← Store.read? ((← Dirs.issued) / s!"{id}.json") | continue
+    let some r := (Json.parse rt).toOption.bind (IssuedRecord.ofJson · |>.toOption) | continue
+    if r.identity != some identity || r.expires ≤ now then continue
+    if r.revocationIds.any revokedSet.contains then continue
+    if best.all (·.expires < r.expires) then best := some r
+  return best
 
 /-- Find an issued record by any of its revocation identifiers, or by a prefix
 of one — so that a person can revoke by the short form the CLI prints. -/

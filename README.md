@@ -227,10 +227,16 @@ kleis approver enrol --name christian-yubikey   # prints a one-time enrolment li
 kleis approval list                             # what is waiting
 ```
 
-A held request whose token is revoked, or past its own expiry, is withdrawn rather than left
-pending (`this request's token has been revoked`), and the page offers no tap for it. A bearer's
-new token, issued alike to the same named bearer, sees and may withdraw what its earlier tokens
-asked for (and where each stands, not the origin's answer); no other token does. A token whose
+A held request is bound to the asking token's identity and the grant, not to the token: while
+any token of that identity is valid, it waits until its own expiry (`approvals.ttl`, 24 h), so a
+token rotated every few hours does not take its pending requests with it. When it is approved, it
+is decided again as the identity's current token would decide it, under the grant as it is then;
+if the grant no longer admits it, or no token of the identity is valid any more, it is not sent
+and is marked `failed` (or `withdrawn`) with the reason. A request of a token without an identity
+— attenuated, or with an unnamed bearer — is withdrawn once its token is revoked or expired, and
+the page offers no tap for it. A bearer's new token, issued alike to the same named bearer, sees
+and may withdraw what its earlier tokens asked for (and where each stands, not the origin's
+answer); no other token does. A token whose
 bearer was left out (`unnamed`, `<issuer>:unnamed`) is matched to nobody else's, so an issuer
 must give each principal a distinct `bearer` for its rotated tokens to find their requests — and
 must never give two principals the same one. Denials, withdrawals, expiry and every tap are in the audit log.
