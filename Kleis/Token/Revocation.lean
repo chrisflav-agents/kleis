@@ -1,5 +1,6 @@
 import Kleis.Token.Issue
 import Std.Data.HashSet
+import Std.Sync.Mutex
 
 /-!
 # Revocation
@@ -23,6 +24,10 @@ open LeanBiscuit
 structure Revocations where
   /-- The revoked identifiers, hex. -/
   ids : List String
+  /-- The identifiers revoked as compromised (`revokeCompromised`), each with the reason given.
+  Every one of them is revoked as well; being listed here also withdraws the requests the token
+  held for approval, which an ordinary revocation leaves to the token's identity. -/
+  compromised : List (String × String) := []
   deriving Inhabited
 
 /-- What was just read from disk, and whatever is in memory that it lacks: a revocation
@@ -34,16 +39,33 @@ taken through a set: compared pairwise it cost the square of the list's length o
 reload, and reloads come every few seconds while jobs end. -/
 def Revocations.merge (disk inMemory : Revocations) : Revocations :=
   let known : Std.HashSet String := disk.ids.foldl (·.insert ·) {}
-  { ids := disk.ids ++ inMemory.ids.filter (!known.contains ·) }
+  let knownCompromised : Std.HashSet String := disk.compromised.foldl (·.insert ·.1) {}
+  { ids := disk.ids ++ inMemory.ids.filter (!known.contains ·)
+    compromised := disk.compromised ++
+      inMemory.compromised.filter (!knownCompromised.contains ·.1) }
+
+/-- The reason a token was revoked as compromised, if it was: the one given with the first of
+`ids` found listed. -/
+def Revocations.compromisedWhy? (r : Revocations) (ids : List String) : Option String :=
+  (r.compromised.find? fun (id, _) => ids.contains id).map (·.2)
+
+/-- The lines of a list file that say something: neither blank nor a `#` comment. -/
+private def listLines (text : String) : List String :=
+  ((text.splitOn "\n").map Str.trim).filter fun l => !l.isEmpty && !l.startsWith "#"
 
 /-- Read the revocation list. -/
 def loadRevocations : IO Revocations := do
-  match ← Store.read? (← Dirs.revocations) with
-  | none => return { ids := [] }
-  | some text =>
-    let ids := ((text.splitOn "\n").map Str.trim).filter fun l =>
-      !l.isEmpty && !l.startsWith "#"
-    return { ids }
+  let ids := match ← Store.read? (← Dirs.revocations) with
+    | none => []
+    | some text => listLines text
+  -- `<id>\t<reason>`, one per line; an id with no reason was revoked as compromised all the same.
+  let compromised := match ← Store.read? (← Dirs.compromised) with
+    | none => []
+    | some text => (listLines text).map fun l =>
+      match l.splitOn "\t" with
+      | id :: rest => (Str.trim id, Str.trim ("\t".intercalate rest))
+      | [] => (l, "")
+  return { ids, compromised }
 
 /-- Revoke every identifier of a token, by its recorded identifiers. -/
 def revoke (ids : List String) : IO Unit := do
@@ -52,6 +74,27 @@ def revoke (ids : List String) : IO Unit := do
   for id in ids do
     if !existing.ids.contains id then
       Store.appendLine path id
+
+/-- A reason as it is kept: on one line, without control characters, at most 200 characters,
+and `revoked as compromised` if none was given. -/
+def compromiseReason (reason : String) : String :=
+  let r := Str.trim (String.map (fun c => if c.toNat < 32 || c.toNat == 127 then ' ' else c) reason)
+  if r.isEmpty then "revoked as compromised" else String.ofList (r.toList.take 200)
+
+/-- Revoke a token as compromised: revoke it (`revoke`), and list its identifiers, with the reason,
+as compromised.  What the token held for approval is then withdrawn with the reason, even while
+another token of its identity is valid — unlike a revocation for rotation, which leaves those
+requests to the identity.  Listed as compromised before it is revoked, so that a daemon that sees
+the revocation already knows it was for a compromise.  A token revoked before may be revoked as
+compromised later. -/
+def revokeCompromised (ids : List String) (reason : String) : IO Unit := do
+  let path ← Dirs.compromised
+  let existing ← loadRevocations
+  let reason := compromiseReason reason
+  for id in ids do
+    if !existing.compromised.any (·.1 == id) then
+      Store.appendLine path s!"{id}\t{reason}"
+  revoke ids
 
 /-- Whether a string is an identity as `identityOf?` writes it: 64 lowercase hexadecimal digits.
 Checked before one is made into a path. -/
@@ -64,15 +107,52 @@ identity's tokens and not every token ever issued. -/
 def identityIndexOf (identity : String) : IO System.FilePath := do
   return (← Dirs.issued) / "identities" / identity
 
+/-- The lock every rewrite of an identity's list (`recordIssued`) is made under, so that two
+tokens of one identity issued at once by the daemon do not each drop the other. -/
+initialize identityIndexLock : Std.Mutex Unit ← Std.Mutex.new ()
+
+/-- The identifiers an identity's list names, in order. -/
+private def indexLines (text : String) : List String :=
+  ((text.splitOn "\n").map Str.trim).filter (!·.isEmpty)
+
+/-- An issued record by the revocation id it is filed under — its first — from its own file
+alone, without `findIssuedExactly?`'s scan of every record when there is none. -/
+def recordFiledUnder? (id : String) : IO (Option IssuedRecord) := do
+  if id.isEmpty || !id.all Char.isHexDigit then return none
+  let some rt ← Store.read? ((← Dirs.issued) / s!"{id}.json") | return none
+  return (Json.parse rt).toOption.bind (IssuedRecord.ofJson · |>.toOption)
+
 /-- Record that a token was issued, so it can be listed and revoked later — and, if it has an
-identity, under that identity. -/
+identity, under that identity.
+
+The identity's list is written again without the tokens that can no longer be the identity's
+valid one — past their expiry when this one was issued, revoked, or without a record — so that
+it holds the tokens that may still be valid, and `liveRecordOf?` does not read one more record
+for every rotation there ever was.  Under `identityIndexLock` in the daemon; a `kleis token issue`
+of the same identity at the same moment could still drop the other's line, and the token it
+names would then not be found as the identity's valid one: what it held would be withdrawn
+early, never kept late. -/
 def recordIssued (r : IssuedRecord) : IO Unit := do
   let dir ← Dirs.issued
   let name := (r.revocationIds.headD "unknown")
   Store.writeSecret (dir / s!"{name}.json") (Bytes.ofString (Json.render r.toJson))
   if let some i := r.identity then
     if validIdentity i && !r.revocationIds.isEmpty then
-      Store.appendLine (← identityIndexOf i) name
+      identityIndexLock.atomically do
+        let path ← identityIndexOf i
+        let revoked : Std.HashSet String := (← loadRevocations).ids.foldl (·.insert ·) {}
+        let listed := match ← Store.read? path with
+          | some text => indexLines text
+          | none => []
+        let mut kept : Array String := #[]
+        for id in listed do
+          if id == name || kept.contains id then continue
+          let some old ← recordFiledUnder? id | continue
+          if old.identity != some i || old.expires ≤ r.issued then continue
+          if old.revocationIds.any revoked.contains then continue
+          kept := kept.push id
+        kept := kept.push name
+        Store.writeSecret path (Bytes.ofString (String.join (kept.toList.map (· ++ "\n"))))
 
 /-- Every token that was issued and has not been forgotten. -/
 def listIssued : IO (Array IssuedRecord) := do
@@ -102,19 +182,19 @@ def findIssuedExactly? (id : String) : IO (Option IssuedRecord) := do
 not revoked and not past its expiry — the one that lasts longest if there are several.  `none`
 if there is none: every token of the identity has been revoked or has expired, and whoever it
 stood for holds no token any more.  A token issued before identities were recorded is not
-found here. -/
+found here.  The list holds the tokens that were not yet dead when the last one was issued
+(`recordIssued`), so this reads a record for each token that may still be valid, not one for
+every rotation. -/
 def liveRecordOf? (identity : String) (revoked : List String) (now : Nat) :
     IO (Option IssuedRecord) := do
   if !validIdentity identity then return none
   let some text ← Store.read? (← identityIndexOf identity) | return none
   let revokedSet : Std.HashSet String := revoked.foldl (·.insert ·) {}
   let mut best : Option IssuedRecord := none
-  for id in ((text.splitOn "\n").map Str.trim).filter (!·.isEmpty) do
+  for id in indexLines text do
     -- The record's own file, not `findIssuedExactly?`: that falls back to reading every record
     -- when a file is missing.
-    if !id.all Char.isHexDigit then continue
-    let some rt ← Store.read? ((← Dirs.issued) / s!"{id}.json") | continue
-    let some r := (Json.parse rt).toOption.bind (IssuedRecord.ofJson · |>.toOption) | continue
+    let some r ← recordFiledUnder? id | continue
     if r.identity != some identity || r.expires ≤ now then continue
     if r.revocationIds.any revokedSet.contains then continue
     if best.all (·.expires < r.expires) then best := some r

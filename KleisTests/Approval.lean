@@ -568,10 +568,21 @@ def rotationTests (ctx : Proxy.Context) (key : Key) (port : Nat) (seen : IO.Ref 
   let some ha ← Approval.load? idA | check "stored" false
   checkEq "bound to the identity" ha.identity identity
   checkEq "and to the grant" ha.grant "local"
+  let firstId := ((Biscuit.revocationIdentifiers first).head?.map Bytes.toHex).getD "?"
+  let validPage ← pageOf idA
+  check "the page names the token that made the request, and when it was issued"
+    (has validPage firstId && has validPage s!"issued {Proxy.showTime now}")
+  check "and, while it is valid, says nothing of deciding it as another token"
+    (!has validPage "no longer valid")
   let second ← recordedToken s!"ops-{run}" (now + 1)
   revoke first
   checkEq "the first token revoked, the next valid: the request still waits" (← status idA) (some "pending")
-  check "the page still offers a tap" (has (← pageOf idA) "Approve with security key")
+  let rotatedPage ← pageOf idA
+  check "the page still offers a tap" (has rotatedPage "Approve with security key")
+  check "it says the token that made it is revoked"
+    (has rotatedPage firstId && has rotatedPage (Proxy.htmlEscape s!"no longer valid: {Approval.tokenRevoked}"))
+  check "and that approved, it is decided as the identity's current token"
+    (has rotatedPage "decided as the current token of the same identity")
   check "the next token sees it pending"
     (has (← api second "GET" s!"/.kleis/v1/approvals/{idA}") "\"status\": \"pending\"")
   let revokedNow := (← ctx.revocations.get).ids
@@ -630,6 +641,17 @@ def rotationTests (ctx : Proxy.Context) (key : Key) (port : Nat) (seen : IO.Ref 
     (has polled "\"status\": \"failed\"" && has polled "refused")
   check "and so does the page" (has (← pageOf idN) "failed</span>: ")
 
+  -- The grant renamed between hold and tap: the request names a grant that no longer exists,
+  -- and the token's grant is not there to admit it.  Not sent.
+  let some idG := approvalIdOf (← through ctx third port "/send" "{\"to\": [\"rot-g@example.org\"]}")
+    | check "a request to rename the grant under is held" false
+  let renamed ← IO.ofExcept (Policy.Grant.ofToml (localGrant.replace "name = \"local\"" "name = \"local-renamed\""))
+  let renamedCtx : Proxy.Context := { ctx with
+    registry := ← IO.mkRef { (← ctx.registry.get) with grants := #[renamed] } }
+  let (sg, ag) ← tap renamedCtx idG
+  checkEq "approved after its grant was renamed, it fails" (sg, ag.str? "status") (200, some "failed")
+  checkEq "and is not sent" (← sentTo "rot-g@example.org") 0
+
   -- Its own expiry still ends it, rotation or not.
   let some idE := approvalIdOf (← through ctx third port "/send" "{\"to\": [\"rot-e@example.org\"]}")
     | check "a request to expire is held" false
@@ -651,6 +673,36 @@ def rotationTests (ctx : Proxy.Context) (key : Key) (port : Nat) (seen : IO.Ref 
   checkEq "a tap is refused" sr 409
   check "saying why" (has ((ar.str? "error").getD "") "no other token of the same identity")
   checkEq "nothing sent" (← sentTo "rot-r@example.org") 0
+
+  -- The identity made again — a token issued to the same bearer, with the same grant and facts —
+  -- after every token of it was revoked: what was withdrawn stays withdrawn.
+  let again ← recordedToken s!"ops-{run}" (now + 3)
+  checkEq "the same identity" (Token.ownIdentity? again) identity
+  checkEq "a withdrawn request is not brought back by a new token of its identity"
+    ((← Proxy.current ctx idR).map (·.status.name)) (some "withdrawn")
+  checkEq "a tap on it is still refused" (← tap ctx idR).1 409
+  let resent := approvalIdOf (← through ctx again port "/send" "{\"to\": [\"rot-r@example.org\"]}")
+  check "the same bytes from the new token are a new request, not the withdrawn one"
+    (resent.isSome && resent != some idR)
+  checkEq "nothing sent" (← sentTo "rot-r@example.org") 0
+  let some idRe := resent | check "held anew" false
+  let some hre ← Approval.load? idRe | check "stored" false
+  checkEq "waiting for a decision of its own" hre.status.name "pending"
+  revoke again
+  -- One that nothing looked at since the identity's last token expired is not withdrawn yet; a
+  -- token of the identity issued before anything looks has it wait on, as across a late rotation
+  -- (docs/design/approvals.md §5).
+  let lapsing ← recordedToken s!"lapse-{run}" (← Store.now) (lifetime := 2)
+  let some idLa := approvalIdOf (← through ctx lapsing port "/send" "{\"to\": [\"rot-la@example.org\"]}")
+    | check "a request of a short-lived identity is held" false
+  IO.sleep 3000
+  let some hla ← Approval.load? idLa | check "stored" false
+  checkEq "its only token expired, nothing has looked at it" hla.status.name "pending"
+  let revival ← recordedToken s!"lapse-{run}" (← Store.now)
+  checkEq "a token of the identity issued before anything looks: it waits on"
+    ((← Proxy.current ctx idLa).map (·.status.name)) (some "pending")
+  revoke revival
+  checkEq "and once that one is revoked, it is withdrawn" (← status idLa) (some "withdrawn")
 
   -- And at send time: the identity revoked after the tap's record moved to `approved`, just
   -- before the request would go, and it is not sent.
@@ -703,6 +755,132 @@ def rotationTests (ctx : Proxy.Context) (key : Key) (port : Nat) (seen : IO.Ref 
   checkEq "nothing sent" (← sentTo "rot-y@example.org") 0
   checkEq "and theirs is untouched" (← status idX) (some "pending")
   ctx.revocations.set { ids := [] }
+
+/-- Revoking a token as compromised withdraws what it held for approval, with the reason, even
+while another token of its identity is valid; a revocation for rotation does not.  And the list
+of an identity's tokens keeps the ones that may still be valid, not every rotation. -/
+def compromiseTests (ctx : Proxy.Context) (key : Key) (port : Nat) (seen : IO.Ref (List String)) :
+    IO Unit := do
+  group "approvals: a token revoked as compromised takes its held requests with it"
+  let originUrl := ctx.config.approvalOrigin
+  let input ← IO.mkRef ByteArray.empty
+  let pageOf (id : String) : IO String := do
+    let out ← IO.mkRef ByteArray.empty
+    Proxy.handleApprovalUi ctx (Net.Stream.ofBuffers input out)
+      { method := "GET", target := s!"/.kleis/approve/{id}", version := "HTTP/1.1"
+        headers := #[], framing := .empty } ByteArray.empty "127.0.0.1"
+    return Kleis.Bytes.toStringLossy (← out.get)
+  let has (s part : String) : Bool := (s.splitOn part).length > 1
+  let status (id : String) : IO (Option String) := return (← Approval.load? id).map (·.status.name)
+  let sentTo (who : String) : IO Nat :=
+    return ((← seen.get).filter fun s => s.startsWith "POST /send" && has s who).length
+  let tap (id : String) : IO (Nat × Json) := do
+    let some h ← Approval.load? id | return (404, .null)
+    let a ← key.assert (Approval.challenge id .approve (Approval.digest h.request)) originUrl "localhost"
+    Proxy.decide ctx id (asTap "approve" a) "127.0.0.1"
+  let idsOf (t : Biscuit) : List String := (Biscuit.revocationIdentifiers t).map Bytes.toHex
+  let revoke (t : Biscuit) : IO Unit := do
+    ctx.revocations.modify fun r => { r with ids := r.ids ++ idsOf t }
+    Proxy.voidDeadApprovals ctx (← Approval.listMeta) (← Store.now)
+  let revokeCompromised (t : Biscuit) (reason : String) : IO Unit := do
+    ctx.revocations.modify fun r => { r with
+      ids := r.ids ++ idsOf t
+      compromised := r.compromised ++ (idsOf t).map (·, Token.compromiseReason reason) }
+    Proxy.voidDeadApprovals ctx (← Approval.listMeta) (← Store.now)
+  let run ← Store.randomId 4
+  let now ← Store.now
+
+  checkEq "a reason is kept on one line" (Token.compromiseReason "laptop\nstolen\t ") "laptop stolen"
+  checkEq "and there is always one" (Token.compromiseReason "  ") "revoked as compromised"
+  checkEq "and it is not unbounded" (Token.compromiseReason (String.ofList (List.replicate 500 'x'))).length 200
+
+  -- Two tokens of one identity, both valid; a request of each.  The first is revoked as
+  -- compromised: its request is withdrawn with the reason, the other's waits.
+  let stolen ← recordedToken s!"comp-{run}" now
+  let kept ← recordedToken s!"comp-{run}" (now + 1)
+  let some idS := approvalIdOf (← through ctx stolen port "/send" "{\"to\": [\"comp-s@example.org\"]}")
+    | check "a request of the stolen token is held" false
+  let some idK := approvalIdOf (← through ctx kept port "/send" "{\"to\": [\"comp-k@example.org\"]}")
+    | check "a request of the other token is held" false
+  revokeCompromised stolen "laptop stolen"
+  let some hs ← Approval.load? idS | check "stored" false
+  checkEq "revoked as compromised, its request is withdrawn though the identity has a valid token"
+    hs.status.name "withdrawn"
+  checkEq "saying why, with the reason" (hs.result.bind (·.error))
+    (some (Approval.tokenCompromised "laptop stolen"))
+  check "the page says so" (has (← pageOf idS) "revoked as compromised: laptop stolen")
+  checkEq "a tap is refused" (← tap idS).1 409
+  checkEq "nothing sent" (← sentTo "comp-s@example.org") 0
+  checkEq "the other token's request waits on" (← status idK) (some "pending")
+  let (sk, ak) ← tap idK
+  checkEq "and approved, it is sent" (sk, ak.str? "status") (200, some "executed")
+
+  -- A revocation for rotation first, then the same token found to be compromised: the request it
+  -- left to the identity is withdrawn then.
+  let rotated ← recordedToken s!"comp-{run}" (now + 2)
+  let some idT := approvalIdOf (← through ctx rotated port "/send" "{\"to\": [\"comp-t@example.org\"]}")
+    | check "a request of a token to rotate is held" false
+  revoke rotated
+  checkEq "revoked for rotation, its request waits" (← status idT) (some "pending")
+  revokeCompromised rotated "found in a log"
+  checkEq "revoked again as compromised, it is withdrawn" (← status idT) (some "withdrawn")
+  checkEq "nothing sent" (← sentTo "comp-t@example.org") 0
+
+  -- Revoked as compromised between the move to `approved` and the send: not sent.
+  let racing ← recordedToken s!"comp-{run}" (now + 3)
+  let some idX := approvalIdOf (← through ctx racing port "/send" "{\"to\": [\"comp-x@example.org\"]}")
+    | check "a request to race is held" false
+  let some hx ← Approval.load? idX | check "stored" false
+  let a ← key.assert (Approval.challenge idX .approve (Approval.digest hx.request)) originUrl "localhost"
+  let field (k : String) : Bytes := ((a.str? k) >>= Base64.decodeUrl?).getD ByteArray.empty
+  let confirmed ← match Approval.confirm (Proxy.relyingParty ctx) (← Approval.loadApprovers) idX
+      .approve (Approval.digest hx.request)
+      { credentialId := field "credential_id", clientDataJSON := field "client_data"
+        authenticatorData := field "authenticator_data", signature := field "signature"
+        userHandle := none } with
+    | .ok (c, approver) => do
+      Approval.updateApprover approver
+      pure c
+    | .error e => throw (IO.userError e)
+  let some (.ok approved) ← Approval.transition idX fun h => .ok { h with status := .approved }
+    | check "moved to approved" false
+  ctx.revocations.modify fun r => { r with
+    ids := r.ids ++ idsOf racing, compromised := r.compromised ++ (idsOf racing).map (·, "stolen") }
+  let done ← Proxy.execute ctx approved confirmed
+  checkEq "revoked as compromised at send time, it fails" done.status.name "failed"
+  checkEq "saying why" (done.result.bind (·.error)) (some (Approval.tokenCompromised "stolen"))
+  checkEq "and is not sent" (← sentTo "comp-x@example.org") 0
+
+  -- On disk: the list of tokens revoked as compromised, read back with the revocation list.
+  let diskToken ← recordedToken s!"comp-disk-{run}" now
+  Token.revokeCompromised (idsOf diskToken) "disk\ttest"
+  let loaded ← Token.loadRevocations
+  check "revoked as compromised on disk, it is revoked" ((idsOf diskToken).all loaded.ids.contains)
+  checkEq "and listed as compromised, with the reason" (loaded.compromisedWhy? (idsOf diskToken))
+    (some "disk test")
+  let merged := Token.Revocations.merge { ids := [] } loaded
+  checkEq "a merge keeps it" (merged.compromisedWhy? (idsOf diskToken)) (some "disk test")
+  ctx.revocations.set { ids := [] }
+
+  -- The identity's list keeps the tokens that may still be valid: one past its expiry, or revoked,
+  -- when the next is issued is left out.
+  let bearer := s!"index-{run}"
+  let short ← recordedToken bearer now (lifetime := 2)
+  let some identity := Token.ownIdentity? short | check "an identity" false
+  let later ← recordedToken bearer (now + 5)
+  let listed : IO (List String) := do
+    let text := (← Store.read? (← Token.identityIndexOf identity)).getD ""
+    return ((text.splitOn "\n").map Str.trim).filter (!·.isEmpty)
+  checkEq "a token expired when the next was issued is left out of the identity's list"
+    (← listed) [(idsOf later).headD ""]
+  Token.revoke (idsOf later)
+  let last ← recordedToken bearer (now + 6)
+  checkEq "and so is one revoked" (← listed) [(idsOf last).headD ""]
+  let other ← recordedToken bearer (now + 7)
+  checkEq "two valid ones are both kept, in order" (← listed) [(idsOf last).headD "", (idsOf other).headD ""]
+  checkEq "the valid one that lasts longest is found"
+    ((← Token.liveRecordOf? identity (← Token.loadRevocations).ids (now + 7)).map (·.revocationIds))
+    (some (idsOf other))
 
 def approvalTests : IO Unit := do
   group "approvals: the `approve` effect"
@@ -1104,6 +1282,7 @@ spec plain
     revokedHoldTests ctx key port seen
     issuerIdentityTests ctx port
     rotationTests ctx key port seen
+    compromiseTests ctx key port seen
 
     -- The audit log has the story.
     let log := (← Store.read? (← Dirs.auditLog)).getD ""

@@ -17,6 +17,7 @@ GET  /.kleis/v1/ca        any valid token: the interception CA, PEM
 POST /.kleis/v1/tokens    an issuer's credential: mint a token
 POST /.kleis/v1/derive    an issuer's credential: make a task token from a spec or a token
 POST /.kleis/v1/revoke    an issuer's credential: revoke a token it minted or derived
+                          (`"compromised": true` and/or a `"reason"`: as compromised)
 GET  /.kleis/v1/setup     any valid token: what a sandbox needs to use it
 GET  /.kleis/v1/card      any valid token: what it lets its bearer do, in prose
 GET  /.kleis/v1/approvals[/<id>]   any valid token: its own requests held for approval
@@ -57,6 +58,11 @@ one issuer may revoke what it minted and nothing else.
 A revocation is written to the list on disk and to the daemon's copy of it in
 the same step.  An orchestrator revokes a job's token when the job ends, and a
 token that went on working until the next reload would make that a formality.
+
+A revocation is for rotation unless it says otherwise: what the token held for approval goes on
+waiting while another token of its identity is valid.  Sent with `"compromised": true` (and a
+`"reason"`, or with the reason alone) it is a revocation as compromised
+(`Token.revokeCompromised`), and what the token held is withdrawn with the reason.
 -/
 
 namespace Kleis
@@ -248,9 +254,17 @@ private def revokeFor (ctx : Context) (issuer : Issuer) (body : Json) :
     | return .error (404, "no token with that revocation id was issued")
   if record.issuedBy != some issuer.name then
     return .error (403, s!"the issuer `{issuer.name}` did not issue that token")
-  Token.revoke record.revocationIds
+  -- `"compromised": true`, or a `reason`, revokes it as compromised (`Token.revokeCompromised`):
+  -- what it held for approval is withdrawn too, whichever other token of its identity is valid.
+  let compromised := body.bool? "compromised" == some true || (body.str? "reason").isSome
+  let reason := Token.compromiseReason ((body.str? "reason").getD "")
+  if compromised then Token.revokeCompromised record.revocationIds reason
+  else Token.revoke record.revocationIds
   ctx.revocations.modify fun r =>
-    { r with ids := r.ids ++ record.revocationIds.filter (!r.ids.contains ·) }
+    { r with ids := r.ids ++ record.revocationIds.filter (!r.ids.contains ·)
+             compromised := r.compromised ++ (if compromised then
+               (record.revocationIds.filter fun id => !r.compromised.any (·.1 == id)).map
+                 (·, reason) else []) }
   -- What the token held for approval can no longer be sent, so it no longer waits.  The
   -- revocation has taken effect: a failure here is logged, not answered, and `Proxy.current`
   -- withdraws such a request the first time it is looked at.
@@ -259,7 +273,8 @@ private def revokeFor (ctx : Context) (issuer : Issuer) (body : Json) :
     let err ← IO.getStderr
     err.putStrLn s!"kleis: withdrawing the revoked token's held requests: {e}"
     err.flush
-  return .ok (.obj [("revoked", .arr (record.revocationIds.map Json.str))])
+  return .ok (.obj ([("revoked", .arr (record.revocationIds.map Json.str))] ++
+    (if compromised then [("compromised", Json.str reason)] else [])))
 
 /-- Serve one request addressed to the daemon. -/
 def handleAdmin (ctx : Context) (client : Net.Stream) (wire : Http.Request) (rest : Bytes)

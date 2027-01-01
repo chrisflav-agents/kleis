@@ -209,6 +209,8 @@ pending ──tap: approve──▶ approved ──sent──▶ executed   (the
    ├──the bearer withdraws─▶ withdrawn
    ├──no valid token left ──▶ withdrawn  (the reason in `result.error`)
    │  to send it with
+   ├──its token revoked ────▶ withdrawn  (`… revoked as compromised: <reason>`)
+   │  as compromised
    └──ttl passes───────────▶ expired
 ```
 
@@ -236,6 +238,12 @@ whether the origin acted on it is unknown, and saying so is better than sending 
 **Expiry** is lazy: a pending record past `approvals.ttl` (24 h) is marked `expired`, and
 audited, the first time anything looks at it — however many tokens of its identity are valid.
 
+**The token that made it, on the page.**  The page names the token that held the request — the
+revocation id `kleis token list` shows, and when it was issued — and, when that token is revoked
+or expired and the request waits for the identity, says so above the buttons: approved, the
+request is decided as the identity's current token would decide it, under the grant as it is
+then.
+
 **Bound to the identity, not the token.**  A bearer's token is replaced — rotated — often, the
 old one revoked, and an approver may not tap within one token's lifetime: the operations
 identity's tokens live a few hours, and a request held late in one would otherwise die with it.
@@ -244,15 +252,17 @@ named) is bound to the identity and to the grant that held it.  It waits until i
 `approvals.ttl`, while any token of the identity is valid; whether one is, kleis reads from what
 it issued: every token it mints is recorded with its identity (`$data/issued/<id>.json`, and
 `$data/issued/identities/<identity>` lists them), and the identity has a valid token while one of
-those is neither revoked nor past its expiry (`Token.liveRecordOf?`).
+those is neither revoked nor past its expiry (`Token.liveRecordOf?`).  Each token issued rewrites
+its identity's list without the tokens already past their expiry or revoked, so the list holds
+the tokens that may still be valid and does not grow with every rotation.
 
 When it is approved and the token that held it is still valid, it is decided with that token.
 Once that token is revoked or expired, it is decided as the identity's current token would decide
 it: the stored token's authority block — every fact, grant, rule and check — without its expiry
 check (`Token.withoutExpiry`), which is exactly what the identity is the digest of, so any token
-of the identity decides alike; the stored token's own revocation set aside, since a token of the
-identity was found valid against the revocations in force now; and with the facts the current
-token remembered (`on_success`).  A token of another identity never speaks for it: the record's
+of the identity decides alike; against the revocations in force now less the stored token's own,
+which is set aside since a token of the identity was found valid against them all; and with the
+facts the current token remembered (`on_success`).  A token of another identity never speaks for it: the record's
 identity must be the stored token's own, or it is not sent.  The grant is the one the record
 names, as it is now — narrowed since to refuse the request, it is not sent.  And the approver has
 approved exactly what is sent: the tap is over the digest of the stored request (§4), which no
@@ -284,6 +294,33 @@ as soon as the token is on the list; it writes nothing (only the daemon writes r
 daemon writes it down the next time it looks.  `withdrawn` rather than a status of its own, so
 that whatever already reads the statuses — an inbox that mirrors pending requests — takes it for
 what it is: done, and nobody's to decide.
+
+**Withdrawn is final.**  A request once `withdrawn` stays so: a token issued later to the same
+bearer with the same grants and facts — the identity made again after all its tokens were
+revoked — does not bring it back, and the same bytes sent with the new token are a new request,
+held and approved afresh.  What is final is the record, written when the daemon looked: one that
+nothing has looked at since the identity's last token *expired* (no revocation, so nothing told
+the daemon) is still `pending`, and a token of the identity issued before anything looks has it
+wait on, as across a rotation that came late.  The same holds for a revocation in the few
+seconds before the daemon sees it — `POST /.kleis/v1/revoke` at once, a `kleis token revoke` on
+its next look at the list, one made while it was stopped when it starts — so a token issued to
+the identity in that moment keeps the request waiting, as if it had been issued first.
+
+**Revoked as compromised.**  Revoking a token for rotation leaves what it held to the identity,
+which is what a rotation needs and the wrong thing for a token that was stolen: whoever holds it
+may have asked for those requests, and a valid token of the identity would have them decided as
+the identity's own.  So a token may be revoked *as compromised*, with a reason —
+`kleis token revoke <id> --compromised --reason "…"`, or `"compromised": true` and a `"reason"`
+on `POST /.kleis/v1/revoke`.  Its revocation ids are listed, with the reason, in
+`$data/compromised` (`Token.revokeCompromised`) as well as revoked, and every request it held —
+it, or any attenuation of it, since the list is checked against every block's id — is withdrawn
+with `this request's token has been revoked as compromised: <reason>`, whichever other token of
+its identity is valid.  One already approved and being decided again is not sent, with the same
+reason.  The daemon watches `$data/compromised` as it watches the revocation list, so a token
+revoked for rotation and found compromised later may be revoked again as compromised and what it
+left waiting is withdrawn then.  Use it whenever the token may have been in other hands — a lost
+laptop, a token in a log or a screenshot, a job that ran code it should not have; the other
+tokens of the identity are not revoked by it, and should be if they may have been exposed too.
 
 A token issued before identities were recorded has no record of its identity, and is not found
 as the identity's valid token; a request it held waits while it is itself valid, and after that

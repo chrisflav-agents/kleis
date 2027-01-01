@@ -239,7 +239,14 @@ and may withdraw what its earlier tokens asked for (and where each stands, not t
 answer); no other token does. A token whose
 bearer was left out (`unnamed`, `<issuer>:unnamed`) is matched to nobody else's, so an issuer
 must give each principal a distinct `bearer` for its rotated tokens to find their requests — and
-must never give two principals the same one. Denials, withdrawals, expiry and every tap are in the audit log.
+must never give two principals the same one.
+
+Revoke a token for rotation with `kleis token revoke <id>`: what it held waits on for the
+identity's next token. Revoke a token that was stolen, leaked or otherwise compromised with
+`kleis token revoke <id> --compromised --reason "laptop stolen"` (or `"compromised": true` and a
+`"reason"` on `POST /.kleis/v1/revoke`): every request it — or an attenuation of it — held is
+withdrawn with the reason, whichever other token of its identity is valid, because whoever holds
+the token may have asked for them. Denials, withdrawals, expiry and every tap are in the audit log.
 [docs/design/approvals.md](docs/design/approvals.md) is the design.
 
 ## Tokens for jobs
